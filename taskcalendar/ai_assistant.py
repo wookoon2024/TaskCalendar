@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -463,165 +464,151 @@ class AIConnectionTestWorker(QThread):
                 pass
 
 
-class AISettingsDialog(QDialog):
-    """AI API 연동 설정 대화상자 (인터넷망/공공기관 행정망 프리셋 지원)"""
+AI_PRESETS: list[tuple[str, str]] = [
+    ("인터넷망 기본 (Command Code AI - GPT-5.6 / Claude)", "commandcode"),
+    ("공공기관 행정망 (CLOVA Studio GOV)", "clova_gov"),
+    ("공공기관 범정부 AI (dev.ai.go.kr)", "gov"),
+    ("사내 자체 구축 LLM / Ollama (직접 입력)", "custom"),
+]
 
-    def __init__(self, parent: QWidget | None = None, palette: dict[str, str] | None = None) -> None:
+
+class AISettingsPanel(QWidget):
+    """AI 연결 설정 화면 (환경설정의 'AI' 페이지와 단독 창이 함께 쓴다).
+
+    카드·라벨 모양은 환경설정 공통 스타일시트(dialog_stylesheet)를 따른다.
+    라벨은 왼쪽 정렬·같은 너비로 두고 입력칸과 세로 가운데를 맞춘다.
+    """
+
+    LABEL_WIDTH = 92
+
+    def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.palette = palette or {}
-        self.setWindowTitle("AI 설정")
-        self.resize(500, 340)
-        self.setWindowFlags(self.windowFlags() & ~Qt.WindowType.WindowContextHelpButtonHint)
-
         self.cfg = AIConfigManager.load(force_reload=True)
         self._test_worker: AIConnectionTestWorker | None = None
-        self.init_ui()
+        self._build()
+        self._loaded = self._current_values()
 
-    def init_ui(self) -> None:
-        bg = self.palette.get("bg", "#F8FAFC")
-        panel = self.palette.get("panel", "#FFFFFF")
-        text = self.palette.get("text", "#1E293B")
-        muted = self.palette.get("muted", "#64748B")
-        line = self.palette.get("line", "#CBD5E1")
-        accent = self.palette.get("accent", "#2563EB")
-        button_text = self.palette.get("button_text", "#FFFFFF")
-        self._muted = muted
+    # ---- 화면 ----
+    def _row_label(self, text: str) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setObjectName("muted")
+        lbl.setFixedWidth(self.LABEL_WIDTH)
+        lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        return lbl
 
-        self.setStyleSheet(f"""
-            QDialog {{
-                background-color: {bg};
-                color: {text};
-                font-family: 'Pretendard', 'Malgun Gothic', 'Segoe UI', sans-serif;
-            }}
-            QLabel {{
-                color: {text};
-                font-size: 12px;
-            }}
-            QGroupBox {{
-                font-weight: bold;
-                border: 1px solid {line};
-                border-radius: 6px;
-                margin-top: 10px;
-                padding-top: 12px;
-                background-color: {panel};
-                color: {text};
-            }}
-            QGroupBox::title {{
-                subcontrol-origin: margin;
-                left: 10px;
-                padding: 0 4px;
-            }}
-            QLineEdit, QComboBox {{
-                background-color: {panel};
-                color: {text};
-                border: 1px solid {line};
-                border-radius: 4px;
-                padding: 5px 8px;
-                font-size: 12px;
-            }}
-            QLineEdit:focus, QComboBox:focus {{
-                border-color: {accent};
-            }}
-        """)
+    def _build(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(10)
 
-        layout = QVBoxLayout(self)
-        layout.setSpacing(12)
-        layout.setContentsMargins(16, 16, 16, 16)
+        conn_card = QFrame()
+        conn_card.setObjectName("card")
+        grid = QGridLayout(conn_card)
+        grid.setContentsMargins(14, 12, 14, 12)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
+        grid.setColumnStretch(1, 1)
 
-        group = QGroupBox("AI 모델 및 API 엔드포인트 설정", self)
-        form = QFormLayout(group)
-        form.setSpacing(10)
-        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        title = QLabel("AI 연결")
+        title.setObjectName("sectionTitle")
+        grid.addWidget(title, 0, 0, 1, 2)
 
-        self.combo_preset = QComboBox(self)
-        self.combo_preset.addItem("인터넷망 기본 (Command Code AI - GPT-5.6 / Claude)", "commandcode")
-        self.combo_preset.addItem("공공기관 행정망 (CLOVA Studio GOV)", "clova_gov")
-        self.combo_preset.addItem("공공기관 범정부 AI (dev.ai.go.kr)", "gov")
-        self.combo_preset.addItem("사내 자체 구축 LLM / Ollama (직접 입력)", "custom")
-        form.addRow("망 환경 프리셋:", self.combo_preset)
+        self.combo_preset = QComboBox()
+        for label, data in AI_PRESETS:
+            self.combo_preset.addItem(label, data)
+        # 긴 프리셋 이름 때문에 카드가 페이지 폭을 넘지 않게 콤보가 줄어들 수 있도록
+        self.combo_preset.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_preset.setMinimumContentsLength(16)
+        grid.addWidget(self._row_label("망 환경"), 1, 0)
+        grid.addWidget(self.combo_preset, 1, 1)
 
-        self.edit_endpoint = QLineEdit(self)
+        self.edit_endpoint = QLineEdit()
         self.edit_endpoint.setText(self.cfg.get("endpoint", DEFAULT_AI_ENDPOINT))
-        form.addRow("API 엔드포인트:", self.edit_endpoint)
+        grid.addWidget(self._row_label("API 주소"), 2, 0)
+        grid.addWidget(self.edit_endpoint, 2, 1)
 
-        key_layout = QHBoxLayout()
-        key_layout.setContentsMargins(0, 0, 0, 0)
-        key_layout.setSpacing(6)
-        self.edit_key = QLineEdit(self)
+        key_row = QHBoxLayout()
+        key_row.setContentsMargins(0, 0, 0, 0)
+        key_row.setSpacing(6)
+        self.edit_key = QLineEdit()
         self.edit_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.edit_key.setText(self.cfg.get("api_key", DEFAULT_AI_KEY))
-        self.btn_toggle_key = QPushButton("보기", self)
-        self.btn_toggle_key.setFixedWidth(52)
-        self.btn_toggle_key.setStyleSheet(f"background-color: {panel}; color: {text}; border: 1px solid {line}; padding: 4px 8px; border-radius: 4px; font-size: 11px;")
+        self.edit_key.setPlaceholderText("API Key를 입력하세요")
+        self.btn_toggle_key = QPushButton("보기")
+        self.btn_toggle_key.setObjectName("secondary")
+        self.btn_toggle_key.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_toggle_key.clicked.connect(self._toggle_key_visibility)
-        key_layout.addWidget(self.edit_key, 1)
-        key_layout.addWidget(self.btn_toggle_key)
-        form.addRow("API Key:", key_layout)
+        key_row.addWidget(self.edit_key, 1)
+        key_row.addWidget(self.btn_toggle_key)
+        grid.addWidget(self._row_label("API Key"), 3, 0)
+        grid.addLayout(key_row, 3, 1)
 
-        self.edit_model = QLineEdit(self)
+        self.edit_model = QLineEdit()
         self.edit_model.setText(self.cfg.get("model", DEFAULT_AI_MODEL))
-        form.addRow("모델명 (Model):", self.edit_model)
+        grid.addWidget(self._row_label("모델명"), 4, 0)
+        grid.addWidget(self.edit_model, 4, 1)
 
-        self.chk_ssl = QCheckBox("표준 SSL 보안 인증서 검증 활성화 (해제 시 기관 사설인증서 허용)", self)
-        self.chk_ssl.setChecked(self.cfg.get("ssl_verify", True))
-        form.addRow("보안 검증:", self.chk_ssl)
+        self.chk_ssl = QCheckBox("SSL 인증서 검증 (해제하면 기관 사설인증서 허용)")
+        self.chk_ssl.setChecked(bool(self.cfg.get("ssl_verify", True)))
+        grid.addWidget(self._row_label("보안 검증"), 5, 0)
+        grid.addWidget(self.chk_ssl, 5, 1)
 
-        layout.addWidget(group)
+        hint = QLabel("업무망·행정망에서 SSL 오류가 나면 '보안 검증'을 해제하세요. API 키는 Windows 암호화로 저장됩니다.")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        grid.addWidget(hint, 6, 0, 1, 2)
+        root.addWidget(conn_card)
 
-        lbl_hint = QLabel(
-            "업무망/행정망 환경에서 SSL 보안 오류가 발생할 경우 '보안 검증' 체크를 해제하시면 기관 내부망에서도 정상 연결됩니다.",
-            self,
-        )
-        lbl_hint.setWordWrap(True)
-        lbl_hint.setStyleSheet(f"color: {muted}; font-size: 11px;")
-        layout.addWidget(lbl_hint)
-
-        # ---- 연결 테스트 영역 ----
-        test_group = QGroupBox("연결 테스트", self)
-        test_layout = QVBoxLayout(test_group)
+        test_card = QFrame()
+        test_card.setObjectName("card")
+        test_layout = QVBoxLayout(test_card)
+        test_layout.setContentsMargins(14, 12, 14, 12)
         test_layout.setSpacing(8)
-
-        test_btn_row = QHBoxLayout()
-        test_btn_row.setSpacing(8)
-        self.btn_test = QPushButton("연결 테스트", self)
-        self.btn_test.setStyleSheet(
-            f"background-color: {panel}; color: {text}; border: 1px solid {line}; "
-            "padding: 6px 14px; border-radius: 4px; font-size: 12px;"
-        )
+        test_title = QLabel("연결 테스트")
+        test_title.setObjectName("sectionTitle")
+        test_layout.addWidget(test_title)
+        test_row = QHBoxLayout()
+        test_row.setSpacing(10)
+        self.btn_test = QPushButton("연결 테스트")
+        self.btn_test.setObjectName("secondary")
+        self.btn_test.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_test.clicked.connect(self._run_connection_test)
-        test_btn_row.addWidget(self.btn_test)
-        test_btn_row.addStretch(1)
-        test_layout.addLayout(test_btn_row)
-
-        self.lbl_test_result = QLabel("아직 테스트하지 않았습니다.", self)
+        test_row.addWidget(self.btn_test, 0, Qt.AlignmentFlag.AlignTop)
+        self.lbl_test_result = QLabel("아직 테스트하지 않았습니다.")
+        self.lbl_test_result.setObjectName("muted")
         self.lbl_test_result.setWordWrap(True)
-        self.lbl_test_result.setStyleSheet(f"color: {muted}; font-size: 11px;")
-        test_layout.addWidget(self.lbl_test_result)
+        self.lbl_test_result.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_test_result.setMinimumHeight(self.btn_test.sizeHint().height())
+        test_row.addWidget(self.lbl_test_result, 1)
+        test_layout.addLayout(test_row)
+        root.addWidget(test_card)
+        root.addStretch(1)
 
-        layout.addWidget(test_group)
-
-        btn_layout = QHBoxLayout()
-        btn_layout.addStretch(1)
-
-        btn_save = QPushButton("설정 저장", self)
-        btn_save.setStyleSheet(f"background-color: {accent}; color: {button_text}; font-weight: bold; padding: 6px 16px; border-radius: 4px; border: none;")
-        btn_save.clicked.connect(self._save_settings)
-
-        btn_cancel = QPushButton("닫기", self)
-        btn_cancel.setStyleSheet(f"background-color: {panel}; color: {text}; border: 1px solid {line}; padding: 6px 14px; border-radius: 4px;")
-        btn_cancel.clicked.connect(self.reject)
-
-        btn_layout.addWidget(btn_save)
-        btn_layout.addWidget(btn_cancel)
-        layout.addLayout(btn_layout)
-
-        # Set preset index without triggering _on_preset_changed
-        curr_provider = self.cfg.get("provider", "commandcode")
-        idx = self.combo_preset.findData(curr_provider)
+        idx = self.combo_preset.findData(self.cfg.get("provider", "commandcode"))
         if idx >= 0:
             self.combo_preset.setCurrentIndex(idx)
-        # Connect only AFTER initial population
         self.combo_preset.currentIndexChanged.connect(self._on_preset_changed)
+
+    # ---- 동작 ----
+    def _current_values(self) -> dict[str, Any]:
+        return {
+            "provider": self.combo_preset.currentData(),
+            "endpoint": self.edit_endpoint.text().strip(),
+            "api_key": self.edit_key.text().strip(),
+            "model": self.edit_model.text().strip(),
+            "ssl_verify": self.chk_ssl.isChecked(),
+        }
+
+    def is_dirty(self) -> bool:
+        return self._current_values() != self._loaded
+
+    def save(self) -> None:
+        """입력값을 저장한다 (바뀐 것이 없으면 아무것도 하지 않음)."""
+        if not self.is_dirty():
+            return
+        AIConfigManager.save(self._current_values())
+        self.cfg = AIConfigManager.load(force_reload=True)
+        self._loaded = self._current_values()
 
     def _toggle_key_visibility(self) -> None:
         if self.edit_key.echoMode() == QLineEdit.EchoMode.Password:
@@ -646,36 +633,32 @@ class AISettingsDialog(QDialog):
             self.edit_model.setText("HCX-003")
             self.edit_key.setPlaceholderText("범정부 AI API 키를 입력하세요")
 
+    def _set_result(self, text: str, color: str | None = None) -> None:
+        self.lbl_test_result.setText(text)
+        self.lbl_test_result.setStyleSheet(f"color: {color};" if color else "")
+
     def _run_connection_test(self) -> None:
         """입력된 현재 설정값으로 실제 API를 호출해 연결 여부 확인"""
         if self._test_worker is not None and self._test_worker.isRunning():
             return
-
-        endpoint = self.edit_endpoint.text().strip()
-        api_key = self.edit_key.text().strip()
-        model = self.edit_model.text().strip()
-        ssl_verify = self.chk_ssl.isChecked()
-
-        if not endpoint:
-            self.lbl_test_result.setText("✗ API 엔드포인트를 입력해 주세요.")
+        values = self._current_values()
+        if not values["endpoint"]:
+            self._set_result("✗ API 주소를 입력해 주세요.", "#DC2626")
             return
-        if not api_key:
-            self.lbl_test_result.setText("✗ API Key를 입력해 주세요.")
+        if not values["api_key"]:
+            self._set_result("✗ API Key를 입력해 주세요.", "#DC2626")
             return
-        if not model:
-            self.lbl_test_result.setText("✗ 모델명을 입력해 주세요.")
+        if not values["model"]:
+            self._set_result("✗ 모델명을 입력해 주세요.", "#DC2626")
             return
-
         self.btn_test.setEnabled(False)
         self.btn_test.setText("테스트 중...")
-        self.lbl_test_result.setText("⏳ 연결 여부를 확인하고 있습니다... (최대 35초)")
-        self.lbl_test_result.setStyleSheet(f"color: {self._muted}; font-size: 11px;")
-
+        self._set_result("⏳ 연결 여부를 확인하고 있습니다... (최대 35초)")
         self._test_worker = AIConnectionTestWorker(
-            endpoint=endpoint,
-            api_key=api_key,
-            model=model,
-            ssl_verify=ssl_verify,
+            endpoint=values["endpoint"],
+            api_key=values["api_key"],
+            model=values["model"],
+            ssl_verify=values["ssl_verify"],
             timeout_sec=int(self.cfg.get("timeout_sec", 35) or 35),
             parent=self,
         )
@@ -687,27 +670,59 @@ class AISettingsDialog(QDialog):
         self.btn_test.setEnabled(True)
         self.btn_test.setText("연결 테스트")
         preview = text[:200] + ("..." if len(text) > 200 else "")
-        self.lbl_test_result.setText(f"✓ 연결 성공 (모델: {model})\n응답: {preview}")
-        self.lbl_test_result.setStyleSheet("color: #16A34A; font-size: 11px;")
+        self._set_result(f"✓ 연결 성공 (모델: {model})\n응답: {preview}", "#16A34A")
 
     def _on_test_failed(self, err: str) -> None:
         self.btn_test.setEnabled(True)
         self.btn_test.setText("연결 테스트")
-        self.lbl_test_result.setText(f"✗ 연결 실패\n{err}")
-        self.lbl_test_result.setStyleSheet("color: #DC2626; font-size: 11px;")
+        self._set_result(f"✗ 연결 실패\n{err}", "#DC2626")
+
+
+class AISettingsDialog(QDialog):
+    """AI 설정 단독 창. 평소에는 open_ai_settings()가 환경설정의 'AI' 페이지를 열고,
+    환경설정을 열 수 없을 때(본 창 없이 편집기만 쓰는 경우 등)에만 이 창을 쓴다."""
+
+    def __init__(self, parent: QWidget | None = None, palette: dict[str, str] | None = None) -> None:
+        super().__init__(parent)
+        from taskcalendar.qt_styles import dialog_stylesheet, resolve_palette
+
+        self.setWindowTitle("AI 설정")
+        self.setWindowFlags(self.windowFlags() & ~Qt.WindowType.WindowContextHelpButtonHint)
+        self.setStyleSheet(dialog_stylesheet(resolve_palette(parent)))
+        self.resize(560, 420)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 14)
+        layout.setSpacing(12)
+        self.panel = AISettingsPanel(self)
+        layout.addWidget(self.panel, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        btn_save = QPushButton("저장")
+        btn_save.setObjectName("primary")
+        btn_save.clicked.connect(self._save_settings)
+        btn_close = QPushButton("닫기")
+        btn_close.clicked.connect(self.reject)
+        btn_row.addWidget(btn_save)
+        btn_row.addWidget(btn_close)
+        layout.addLayout(btn_row)
 
     def _save_settings(self) -> None:
-        new_data = {
-            "provider": self.combo_preset.currentData(),
-            "endpoint": self.edit_endpoint.text().strip(),
-            "api_key": self.edit_key.text().strip(),
-            "model": self.edit_model.text().strip(),
-            "ssl_verify": self.chk_ssl.isChecked(),
-        }
-        AIConfigManager.save(new_data)
-        self.cfg = AIConfigManager.load(force_reload=True)
-        QMessageBox.information(self, "설정 완료", "AI 연동 설정이 성공적으로 저장되었습니다.")
+        self.panel.save()
+        QMessageBox.information(self, "설정 완료", "AI 연결 설정을 저장했습니다.")
         self.accept()
+
+
+def open_ai_settings(source: QWidget | None, palette: dict[str, str] | None = None) -> None:
+    """[AI 설정] 버튼: 환경설정 창의 'AI' 페이지를 연다. 본 창을 찾지 못하면 단독 창을 띄운다."""
+    from PySide6.QtWidgets import QApplication
+
+    for w in QApplication.topLevelWidgets():
+        if hasattr(w, "_open_settings") and hasattr(w, "repository"):
+            w._open_settings("ai")
+            return
+    AISettingsDialog(source, palette=palette).exec()
 
 
 class PromptTextEdit(QTextEdit):
@@ -950,8 +965,7 @@ class AIChatDialog(QDialog):
         layout.addLayout(bottom_row)
 
     def _open_settings(self) -> None:
-        dlg = AISettingsDialog(self, palette=self.palette)
-        dlg.exec()
+        open_ai_settings(self, self.palette)
 
     def _on_prompt_enter_pressed(self) -> None:
         if self.btn_send.isEnabled():
@@ -1282,8 +1296,7 @@ class AIAnalyzeDialog(QDialog):
         layout.addLayout(bottom_row)
 
     def _open_settings(self) -> None:
-        dlg = AISettingsDialog(self, palette=self.palette)
-        dlg.exec()
+        open_ai_settings(self, self.palette)
 
     def _start_analysis(self) -> None:
         if not self.doc_text:

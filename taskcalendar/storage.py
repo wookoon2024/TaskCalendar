@@ -770,6 +770,23 @@ class EncryptedRepository:
             if name not in existing:
                 self.connection.execute(sql)
 
+        # 예전 회신 일정에 자동으로 채워지던 설명("접수 문서 '…' 의 회신기한입니다.")을 비운다 (직접 쓴 설명은 그대로)
+        try:
+            self.connection.execute(
+                "UPDATE entries SET description = '' WHERE linked_doc_id IS NOT NULL "
+                "AND description LIKE '접수 문서 ''%'' 의 회신기한입니다.'"
+            )
+        except Exception as desc_err:
+            logger.warning("Could not clear old reply descriptions: %s", desc_err)
+        # 크롬 확장에서 넘어온 일정의 내용에 제목만 '1. 제목: …' 으로 들어간 경우 비운다 (제목 칸에 이미 있음)
+        try:
+            self.connection.execute(
+                "UPDATE entries SET description = '' WHERE entry_type = 'schedule' "
+                "AND description = '1. 제목: ' || title"
+            )
+        except Exception as desc_err:
+            logger.warning("Could not clear title-only descriptions: %s", desc_err)
+
         existing_work_cat_cols = {row["name"] for row in self.connection.execute("PRAGMA table_info(work_categories)").fetchall()}
         if "parent_id" not in existing_work_cat_cols:
             try:
@@ -1221,7 +1238,7 @@ class EncryptedRepository:
 
     def _seed(self) -> None:
         # Keep initial DB empty; only default settings are seeded.
-        self.set_setting("theme", "light")
+        self.set_setting("theme", "warm")  # 새로 설치하면 웜 스킨
 
     def set_setting(self, key: str, value: str) -> None:
         self.connection.execute(
@@ -1400,7 +1417,9 @@ class EncryptedRepository:
         return self._row_to_entry(row) if row else None
 
     def reply_schedule_title(self, doc_title: str) -> str:
-        fmt = self.get_setting("doc_reply_title_format", "") or "[문서] {제목} 회신"
+        fmt = self.get_setting("doc_reply_title_format", "") or "{제목} 회신"
+        if fmt.strip() == "[문서] {제목} 회신":  # 예전 기본값: 문서 연결은 이제 달력에서 그림으로 표시
+            fmt = "{제목} 회신"
         return fmt.replace("{제목}", doc_title).replace("{title}", doc_title)
 
     def set_reply_schedule(self, doc: CalendarEntry, enabled: bool) -> CalendarEntry | None:
@@ -1417,7 +1436,7 @@ class EncryptedRepository:
             sched = CalendarEntry(
                 entry_type=EntryType.SCHEDULE,
                 title=self.reply_schedule_title(doc.title),
-                description=f"접수 문서 '{doc.title}' 의 회신기한입니다.",
+                description="",  # 문서 연결은 달력에서 그림으로 보이므로 설명을 따로 채우지 않음
                 day=doc.reply_due,
                 start_date=doc.reply_due,
                 start_time=doc.reply_time or "",

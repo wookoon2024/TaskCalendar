@@ -93,6 +93,4 @@ generate_demo_video.py
 
 # 시연 녹화용 크롬 프로필 (로그인 정보 포함)
 demo_video/chrome_profile/
-
-# Executables: GitHub keeps source only (exe is distributed via GitLab / build)
 *.exe

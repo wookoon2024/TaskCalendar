@@ -5451,8 +5451,8 @@ _REL_BADGE_COLORS = {
 class RelatedRowDelegate(QStyledItemDelegate):
     """관련 일정·문서·북마크 목록의 한 줄: [날짜] 제목 …… [오른쪽 정보]. 세 목록이 같은 모양."""
 
-    ROW_H = 30
-    LEAD_W = 62
+    ROW_H = 32
+    LEAD_W = 58
 
     def __init__(self, owner, parent=None) -> None:
         super().__init__(parent)
@@ -5460,7 +5460,7 @@ class RelatedRowDelegate(QStyledItemDelegate):
 
     def sizeHint(self, option, index):
         size = super().sizeHint(option, index)
-        size.setHeight(self.ROW_H)
+        size.setHeight(scale_px(self.ROW_H))  # 설정의 글꼴 크기 배율을 따른다
         return size
 
     def paint(self, painter, option, index) -> None:
@@ -5490,10 +5490,15 @@ class RelatedRowDelegate(QStyledItemDelegate):
             painter.drawRoundedRect(QRectF(rect), 5, 5)
 
         base_font = QFont(option.font)
-        base_font.setPixelSize(12)
+        base_font.setPixelSize(scale_px(13))
         small_font = QFont(base_font)
-        small_font.setPixelSize(11)
+        small_font.setPixelSize(scale_px(12))
         text = index.data(Qt.ItemDataRole.DisplayRole) or ""
+        for prefix in ("[문서] ", "[업무] "):  # 예전 연계 일정 제목의 머리말은 빼고 보인다
+            if text.startswith(prefix):
+                text = text[len(prefix):]
+                break
+        lead_w = scale_px(self.LEAD_W)
 
         if not enabled:  # (등록된 일정 없음) 같은 안내 줄
             painter.setFont(small_font)
@@ -5508,9 +5513,9 @@ class RelatedRowDelegate(QStyledItemDelegate):
         if lead:
             painter.setFont(small_font)
             painter.setPen(muted_c)
-            painter.drawText(QRect(x, rect.top(), self.LEAD_W, rect.height()),
+            painter.drawText(QRect(x, rect.top(), lead_w, rect.height()),
                              Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, lead)
-            x += self.LEAD_W
+            x += lead_w
 
         badge = index.data(REL_BADGE_ROLE)
         if badge:  # 회신 D-day: 배경 없이 글자색만
@@ -5528,7 +5533,7 @@ class RelatedRowDelegate(QStyledItemDelegate):
         if tail:
             painter.setFont(small_font)
             fm_t = QFontMetrics(small_font)
-            tw = min(fm_t.horizontalAdvance(tail), 90)
+            tw = min(fm_t.horizontalAdvance(tail), scale_px(100))
             painter.setPen(muted_c)
             painter.drawText(QRect(right - tw, rect.top(), tw, rect.height()),
                              Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
@@ -5564,7 +5569,7 @@ class WorkManagerDialog(QDialog):
             from taskcalendar.themes import THEMES
             theme_name = "light"
             if self.repository:
-                theme_name = self.repository.get_setting("theme", "light")
+                theme_name = self.repository.get_setting("theme", "warm")
             p = THEMES.get(theme_name, THEMES.get("light", {}))
         self.palette = p
 
@@ -6562,7 +6567,7 @@ class WorkManagerDialog(QDialog):
         # 상단 헤더: [일정 0] [문서 0] [북마크 0] 밑줄 탭 + 우측 [+ 추가] 버튼, 아래로 긴 선
         self.related_tab_bar = QFrame()
         self.related_tab_bar.setObjectName("relatedTabBar")
-        self.related_tab_bar.setFixedHeight(32)
+        self.related_tab_bar.setFixedHeight(scale_px(34))
         sched_header = QHBoxLayout(self.related_tab_bar)
         sched_header.setContentsMargins(0, 0, 0, 0)
         sched_header.setSpacing(2)
@@ -10478,7 +10483,10 @@ class WorkManagerDialog(QDialog):
                 )
                 self.repository.save()
         sheet_title = (sheet.title or "새 업무").strip()
-        reg_title = sheet_title if (sheet_title.startswith("[문서]") or sheet_title.startswith("[업무]")) else f"[문서] {sheet_title}"
+        # 업무 연결은 달력에서 그림으로 표시하므로 제목·내용에 [문서] 를 붙이지 않는다
+        from taskcalendar.qt_main_window import strip_link_prefix
+
+        reg_title = strip_link_prefix(sheet_title) or "새 업무"
         saved = self.main_window.register_schedule_from_work(
             title=reg_title,
             description=reg_title,
@@ -10495,7 +10503,9 @@ class WorkManagerDialog(QDialog):
             QMessageBox.warning(self, "오류", "메인 캘린더 창을 찾을 수 없습니다.")
             return
         cat_clean = cat_name.strip()
-        reg_title = cat_clean if (cat_clean.startswith("[문서]") or cat_clean.startswith("[업무]")) else f"[문서] {cat_clean}"
+        from taskcalendar.qt_main_window import strip_link_prefix
+
+        reg_title = strip_link_prefix(cat_clean) or cat_clean
         saved = self.main_window.register_schedule_from_work(
             title=reg_title,
             description=reg_title,
@@ -11193,7 +11203,7 @@ class WorkManagerDialog(QDialog):
                 background: transparent;
                 color: {accent};
                 font-weight: 600;
-                font-size: 12px;
+                font-size: 13px;
                 border: none;
                 border-bottom: 2px solid {accent};
                 border-radius: 0px;
@@ -11205,7 +11215,7 @@ class WorkManagerDialog(QDialog):
                 background: transparent;
                 color: {muted};
                 font-weight: normal;
-                font-size: 12px;
+                font-size: 13px;
                 border: none;
                 border-bottom: 2px solid transparent;
                 border-radius: 0px;

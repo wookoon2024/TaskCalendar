@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from typing import Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QPushButton, QVBoxLayout, QWidget
 
 from taskcalendar.fonts import font_family_css
@@ -133,7 +134,7 @@ class WindowSwitcherBar(QFrame):
         else:
             self.service_button.hide()
         if open_settings:
-            self.settings_button.clicked.connect(open_settings)
+            self.settings_button.clicked.connect(lambda: open_settings())  # clicked 의 bool 이 탭 이름으로 넘어가지 않게
             layout.addWidget(self.settings_button, 0, Qt.AlignmentFlag.AlignVCenter)
         else:
             self.settings_button.hide()
@@ -432,3 +433,46 @@ def embed_window_page(dialog: QWidget, band: "WindowSwitcherBar", page: str) -> 
     dialog._embedded_page = True
     return dialog
 
+
+# ---------------------------------------------------------------- 글자 가운데 맞춤
+_INK_CACHE: dict[tuple[str, str], tuple[int, int]] = {}
+
+
+def _text_ink_span(font: QFont, text: str) -> tuple[int, int]:
+    """글자를 실제로 그려 보고 잉크의 (위, 아래) 를 기준선 기준으로 잰다. 글꼴 힌팅까지 반영됨."""
+    key = (font.key(), text)
+    if key in _INK_CACHE:
+        return _INK_CACHE[key]
+    fm = QFontMetrics(font)
+    w = max(4, fm.horizontalAdvance(text) + 8)
+    h = fm.height() + 8
+    img = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
+    img.fill(0)
+    p = QPainter(img)
+    p.setFont(font)
+    p.setPen(QColor("#000000"))
+    base = 4 + fm.ascent()
+    p.drawText(QPointF(4, base), text)
+    p.end()
+    top, bottom = None, None
+    for y in range(h):
+        for x in range(w):
+            if (img.pixel(x, y) >> 24) & 0xFF > 60:
+                if top is None:
+                    top = y
+                bottom = y
+                break
+    if top is None:
+        span = (-fm.ascent(), 0)
+    else:
+        span = (top - base, bottom + 1 - base)
+    _INK_CACHE[key] = span
+    return span
+
+
+def draw_text_centered(painter, fm: QFontMetrics, rect: QRectF, text: str) -> None:
+    """실제 그려지는 글자 모양 기준으로 위아래·좌우 여백이 같게 가운데에 그린다."""
+    top, bottom = _text_ink_span(painter.font(), text)
+    x = rect.center().x() - fm.horizontalAdvance(text) / 2
+    baseline = round(rect.center().y() - (top + bottom) / 2)
+    painter.drawText(QPointF(x, baseline), text)

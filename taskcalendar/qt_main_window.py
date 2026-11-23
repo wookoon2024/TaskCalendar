@@ -13,8 +13,8 @@ from uuid import uuid4
 from datetime import date, datetime, timedelta, time as datetime_time
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, QObject, QMimeData, Signal, QEvent
-from PySide6.QtGui import QAction, QColor, QDrag, QFont, QFontMetrics, QGuiApplication, QIcon, QKeySequence, QPainter, QPageLayout, QPalette, QPixmap, QShortcut, QTransform
+from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt, QTimer, QObject, QMimeData, Signal, QEvent, QUrl
+from PySide6.QtGui import QAction, QColor, QDrag, QFont, QFontMetrics, QGuiApplication, QIcon, QKeySequence, QPainter, QPageLayout, QPalette, QPen, QPixmap, QShortcut, QTransform
 from PySide6.QtPrintSupport import QPrintPreviewDialog, QPrintPreviewWidget, QPrinter
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -497,11 +497,17 @@ class DayCell(QFrame):
         layout.setContentsMargins(2, 1, 0, 4)
         layout.setSpacing(2)
 
-        header = QHBoxLayout()
+        # 날짜 줄은 높이를 고정한다: [오늘]·[선택] 표시가 붙어도 아래 일정이 밀려 내려가지 않게
+        header_box = QWidget()
+        header_box.setStyleSheet("background: transparent;")
+        header = QHBoxLayout(header_box)
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(4)
         self.number_label = QLabel("")
         self.number_label.setStyleSheet("font-size: 11pt; background: transparent;")
+        self.number_label.ensurePolished()
+        self._header_h = max(18, self.number_label.sizeHint().height())
+        header_box.setFixedHeight(self._header_h)
         header.addWidget(self.number_label)
         self.lunar_label = QLabel("")
         self.lunar_label.setStyleSheet("font-size: 8pt; background: transparent; border: none;")
@@ -509,9 +515,10 @@ class DayCell(QFrame):
         header.addWidget(self.lunar_label)
         header.addStretch(1)
         self.badge_label = QLabel("")
+        self.badge_label.setMaximumHeight(self._header_h)
         self.badge_label.hide()
-        header.addWidget(self.badge_label)
-        layout.addLayout(header)
+        header.addWidget(self.badge_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(header_box)
 
         self.items_layout = QVBoxLayout()
         self.items_layout.setContentsMargins(0, 0, 0, 0)
@@ -617,6 +624,35 @@ class DayCell(QFrame):
         return payload
 
 
+LINK_PREFIXES = ("[문서]", "[업무]")
+
+
+def entry_link_kind(entry) -> str:
+    """일정이 실제 문서나 업무와 연결돼 있으면 'doc' / 'work', 아니면 ''."""
+    if getattr(entry, "linked_doc_id", None):
+        return "doc"
+    if getattr(entry, "linked_work_id", None):
+        return "work"
+    return ""
+
+
+def strip_link_prefix(title: str) -> str:
+    """연결 일정 제목 앞의 '[문서]'·'[업무]' 를 뗀다 (화면 표시용, 저장값은 그대로)."""
+    text = (title or "").strip()
+    changed = True
+    while changed:
+        changed = False
+        for prefix in LINK_PREFIXES:
+            if text.startswith(prefix):
+                text = text[len(prefix):].lstrip()
+                changed = True
+    return text
+
+
+def link_icon_path(kind: str) -> str:
+    return str(asset_path("link_doc.svg" if kind == "doc" else "link_work.svg"))
+
+
 class DraggableCalendarEntryChip(QFrame):
     def __init__(
         self,
@@ -669,6 +705,18 @@ class DraggableCalendarEntryChip(QFrame):
         chip_layout = QHBoxLayout(self)
         chip_layout.setContentsMargins(3, 0, 3, 0)
         chip_layout.setSpacing(1)
+        link_kind = entry_link_kind(entry)
+        if link_kind:
+            # 실제 문서·업무와 연결된 일정: 제목의 [문서] 글자 대신 작은 그림으로 표시
+            link_lbl = QLabel()
+            link_lbl.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            dpr = self.devicePixelRatioF() if hasattr(self, "devicePixelRatioF") else 1.0
+            link_pix = QIcon(link_icon_path(link_kind)).pixmap(QSize(13, 13), dpr)
+            link_lbl.setPixmap(link_pix)
+            link_lbl.setFixedSize(15, 15)
+            link_lbl.setStyleSheet("background: transparent; border: none;")
+            link_lbl.setToolTip("문서와 연결된 일정" if link_kind == "doc" else "업무와 연결된 일정")
+            chip_layout.addWidget(link_lbl)
         if entry.icon_type:
             pix = get_sticker_pixmap(entry.icon_type)
             if pix and not pix.isNull():
@@ -876,6 +924,55 @@ class ClickableLabel(QLabel):
             return
         super().mouseDoubleClickEvent(event)
 
+
+
+class InkChipLabel(ClickableLabel):
+    """작은 알약 표시 (달력 칸 '문서 N건'). 글자를 실제 잉크 기준으로 위아래 가운데에 그린다.
+
+    QLabel 기본 그리기는 한글 글꼴에서 글자가 아래로 치우쳐 보여 직접 그린다.
+    """
+
+    def __init__(self, text: str, parent=None) -> None:
+        super().__init__(text, parent, is_elided=False)
+        self.chip_bg = QColor("#E4F1EC")
+        self.chip_fg = QColor("#1F6F62")
+        self.chip_hover = QColor("#1F6F62")
+        self._hover = False
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+
+    def set_chip_colors(self, bg: str, fg: str, hover_border: str) -> None:
+        self.chip_bg, self.chip_fg, self.chip_hover = QColor(bg), QColor(fg), QColor(hover_border)
+        font = QFont(self.font())
+        font.setPixelSize(11)
+        font.setBold(True)
+        self.setFont(font)
+        self.setFixedWidth(QFontMetrics(font).horizontalAdvance(self.text()) + 16)
+        self.update()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        from taskcalendar.ui_common import draw_text_centered
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        radius = rect.height() / 2
+        p.setBrush(self.chip_bg)
+        p.setPen(QPen(self.chip_hover, 1) if self._hover else Qt.PenStyle.NoPen)
+        p.drawRoundedRect(rect, radius, radius)
+        p.setFont(self.font())
+        p.setPen(self.chip_fg)
+        draw_text_centered(p, QFontMetrics(self.font()), rect, self.text())
+        p.end()
 
 class ClickableTextEdit(QTextEdit):
     clicked = Signal()
@@ -2518,7 +2615,7 @@ class MainWindow(QMainWindow):
 
     def _open_settings_from_tray(self) -> None:
         self._show_from_tray()
-        self._open_settings()
+        self._open_settings("general")
 
     def _open_add_from_tray(self) -> None:
         self._show_from_tray()
@@ -3090,12 +3187,30 @@ class MainWindow(QMainWindow):
         self._window_state_dirty = True
         if self._last_window_was_maximized:
             normal_geometry = self.normalGeometry()
-            if normal_geometry.isValid():
+            if normal_geometry.isValid() and not self._fills_screen(normal_geometry):
                 self._last_normal_geometry = QRect(normal_geometry)
             return
         current_geometry = self.geometry()
-        if current_geometry.isValid():
+        # 최대화로 바뀌는 도중에는 상태가 아직 '보통'인데 크기는 이미 화면 가득이라,
+        # 그 크기를 '보통 크기'로 기억하면 최대화를 풀어도 화면 가득한 창이 된다.
+        if current_geometry.isValid() and not self._fills_screen(current_geometry):
             self._last_normal_geometry = QRect(current_geometry)
+
+    def _fills_screen(self, rect: QRect) -> bool:
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return False
+        avail = screen.availableGeometry()
+        # 화면의 90% 이상이면 '보통 크기'로 보기 어렵다 (최대화 크기이거나 예전에 잘못 저장된 값)
+        return rect.width() >= avail.width() * 0.9 and rect.height() >= avail.height() * 0.9
+
+    def _default_normal_geometry(self) -> QRect:
+        screen = self.screen() or QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1600, 900)
+        # 80% 는 최대창과 거의 구분이 안 돼 3분의 2 정도로 연다 (1920×1080 → 약 1250×740)
+        w = min(avail.width(), max(1100, int(avail.width() * 0.65)))
+        h = min(avail.height(), max(700, int(avail.height() * 0.72)))
+        return QRect(avail.x() + (avail.width() - w) // 2, avail.y() + (avail.height() - h) // 2, w, h)
 
     def _restore_window_state(self) -> None:
         from taskcalendar.desktop_services import force_window_to_foreground
@@ -3141,6 +3256,9 @@ class MainWindow(QMainWindow):
         if w < 980 or h < 620:
             return
         self._last_normal_geometry = QRect(x, y, w, h)
+        if self._fills_screen(self._last_normal_geometry):
+            # 예전에 최대화 크기가 '보통 크기'로 저장된 경우 → 화면의 80% 크기로 가운데 놓는다
+            self._last_normal_geometry = self._default_normal_geometry()
         self._last_window_was_maximized = maximized
         self._window_state_dirty = False
 
@@ -3149,6 +3267,19 @@ class MainWindow(QMainWindow):
             self.setGeometry(self._last_normal_geometry)
         if self._last_window_was_maximized:
             self.setWindowState(self.windowState() | Qt.WindowMaximized)
+
+    def _fix_unmaximized_size(self) -> None:
+        """최대화 상태로 처음 뜬 창은 Qt·Windows 가 '보통 크기'를 최대화 크기로 기억한다.
+        그래서 최대화를 풀어도 화면 가득 남는다 → 그때는 기억해 둔 보통 크기로 되돌린다."""
+        if self.isMaximized() or self.isMinimized() or self.isFullScreen():
+            return
+        if not self._fills_screen(self.geometry()):
+            return
+        geo = self._last_normal_geometry
+        if not geo.isValid() or self._fills_screen(geo):
+            geo = self._default_normal_geometry()
+            self._last_normal_geometry = QRect(geo)
+        self.setGeometry(geo)
 
     def _persist_window_state(self) -> None:
         if not self._window_state_dirty:
@@ -4909,10 +5040,9 @@ class MainWindow(QMainWindow):
 
     def _create_task_count_badge(self, target_day: date, tasks: list[CalendarEntry]) -> QWidget:
         count = len(tasks)
-        badge = ClickableLabel(f"문서 {count}건", is_elided=False)
+        badge = InkChipLabel(f"문서 {count}건")
         badge.setCursor(Qt.PointingHandCursor)
         badge.setFixedHeight(18)
-        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         is_dark = self.theme_name == "dark"
         # 작은 알약: 스킨의 강조색 옅은 바탕 + 강조색 글씨 (스킨마다 어울리는 색)
@@ -4931,19 +5061,9 @@ class MainWindow(QMainWindow):
         accent_col = accent_c
         line_col = "#475569" if is_dark else "#CBD5E1"
 
+        badge.set_chip_colors(chip_bg, accent_c, accent_c)
         badge.setStyleSheet(f"""
-            QLabel {{
-                background-color: {chip_bg};
-                color: {accent_c};
-                border: 1px solid {chip_bg};
-                border-radius: 8px;
-                padding: 0px 7px;
-                font-size: 11px;
-                font-weight: 600;
-            }}
-            QLabel:hover {{
-                border: 1px solid {accent_c};
-            }}
+            QLabel {{ background: transparent; border: none; padding: 0px; margin: 0px; }}
             QToolTip {{
                 background-color: {panel_col};
                 color: {text_main};
@@ -4973,15 +5093,25 @@ class MainWindow(QMainWindow):
         if count > 10:
             html_lines.append(f"<nobr><span style=\"color: {text_muted};\">외 {count - 10}건...</span></nobr><br>")
         html_lines.append("</div>")
-        html_lines.append(f"<div style=\"font-size: 10.5px; color: {text_muted}; margin-top: 6px; white-space: nowrap;\"><nobr>(클릭 시 해당 일자 선택 및 문서 리스트 열기)</nobr></div>")
+        html_lines.append(f"<div style=\"font-size: 10.5px; color: {text_muted}; margin-top: 6px; white-space: nowrap;\"><nobr>(누르면 문서 탭에서 이 문서들을 골라 보여 줍니다)</nobr></div>")
         html_lines.append("</div>")
         badge.setToolTip("".join(html_lines))
 
-        def _on_badge_clicked(day=target_day):
+        ids = [t.entry_id for t in tasks if t.entry_id]
+
+        def _on_badge_clicked(day=target_day, ids=ids):
             self.selected_day = day
             self.sidebar_mode = "day"
             self._render_sidebar()
             self._open_task_manager()
+            # 그날 문서들을 문서 목록에서 한꺼번에 골라 둔다
+            tm = getattr(self, "_task_manager_dialog", None)
+            if tm is not None and hasattr(tm, "select_and_highlight_tasks"):
+                try:
+                    tm.reload_tasks()
+                    tm.select_and_highlight_tasks(ids)
+                except Exception:
+                    logger.exception("Failed to select the day's documents")
 
         badge.clicked.connect(_on_badge_clicked)
         return badge
@@ -5259,7 +5389,26 @@ class MainWindow(QMainWindow):
         title_lbl.clicked.connect(lambda e=entry: self._open_search_result(e))
         row_layout.addWidget(title_lbl)
 
-        if entry.description:
+        shown_title = ""
+        if entry.entry_type != EntryType.MEMO:
+            # 일정 제목 줄: 문서·업무와 연결된 일정은 [문서] 글자 대신 그림
+            import html as _html
+
+            link_kind = entry_link_kind(entry)
+            shown_title = strip_link_prefix(entry.title or "") if link_kind else (entry.title or "").strip()
+            if shown_title:
+                icon_html = ""
+                if link_kind:
+                    icon_url = QUrl.fromLocalFile(link_icon_path(link_kind)).toString()
+                    icon_html = f'<img src="{icon_url}" width="13" height="13" style="vertical-align: middle;">&nbsp;'
+                name_lbl = ClickableLabel(f"{icon_html}{_html.escape(shown_title)}", is_elided=False)
+                name_lbl.setWordWrap(True)
+                name_lbl.setStyleSheet(f"color: {self.palette['text']}; background: transparent; border: none; font-size: 12px;")
+                name_lbl.clicked.connect(lambda e=entry: self._open_search_result(e))
+                row_layout.addWidget(name_lbl)
+
+        desc_core = strip_link_prefix(entry.description or "") if entry_link_kind(entry) else (entry.description or "")
+        if entry.description and desc_core.strip() and desc_core.strip() != shown_title:
             if entry.description.strip().startswith("<"):
                 from PySide6.QtGui import QTextDocument
                 doc = QTextDocument()
@@ -5297,7 +5446,11 @@ class MainWindow(QMainWindow):
             return text
         lines = text.splitlines()
         title = (entry.title or "").strip()
-        if title and lines and lines[0].strip() == title:
+        first = lines[0].strip() if lines else ""
+        same_as_title = bool(title) and (
+            first == title or (bool(entry_link_kind(entry)) and strip_link_prefix(first) == strip_link_prefix(title))
+        )
+        if same_as_title:
             return "\n".join(lines[1:]).lstrip("\n")
         return text
 
@@ -5964,7 +6117,18 @@ class MainWindow(QMainWindow):
 
         # 일정/업무 카드 상단에 제목을 별도 줄로 표시 (본문 표시 모드에서도 클릭한 항목이 명확히 보이도록)
         if entry.entry_type != EntryType.MEMO and not hide_cal_body:
-            title_label = ClickableLabel(entry.title or "")
+            link_kind = entry_link_kind(entry)
+            if link_kind:
+                import html as _html
+
+                shown = _html.escape(strip_link_prefix(entry.title or ""))
+                icon_url = QUrl.fromLocalFile(link_icon_path(link_kind)).toString()
+                title_label = ClickableLabel(
+                    f'<img src="{icon_url}" width="14" height="14" style="vertical-align: middle;">&nbsp;{shown}',
+                    is_elided=False,
+                )
+            else:
+                title_label = ClickableLabel(entry.title or "")
             title_label.setWordWrap(True)
             title_label.setToolTip(entry.title or "")
             title_label.setStyleSheet(
@@ -6172,8 +6336,7 @@ class MainWindow(QMainWindow):
 
         if entry.description and not hide_body:
             body_text = self._entry_body_text(entry)
-            if not body_text.strip():
-                body_text = entry.description
+        if entry.description and not hide_body and body_text.strip():  # 제목과 같은 내용뿐이면 본문 칸을 띄우지 않음
             desc = ClickableTextEdit()
             desc.setReadOnly(True)
             if body_text.strip().startswith("<"):
@@ -6250,7 +6413,10 @@ class MainWindow(QMainWindow):
 
             layout.addWidget(attach_block)
 
-        if hide_body or (not entry.description and not entry.attachments):
+        # 한 줄짜리 카드(제목 줄을 따로 두지 않는 메모·제목만 보기)만 40px 로 고정한다.
+        # 일정 카드는 제목 줄 + 정보 줄이 있어 40px 에 넣으면 겹친다 → 내용 높이에 맞춤.
+        has_title_row = entry.entry_type != EntryType.MEMO and not hide_cal_body
+        if not has_title_row and (hide_body or (not entry.description and not entry.attachments)):
             card.setFixedHeight(40)
 
 
@@ -6496,7 +6662,8 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _entry_title_text(entry: CalendarEntry) -> str:
         icon = MainWindow._entry_icon(entry)
-        return f"{icon} {entry.title}".strip() if icon else entry.title
+        title = strip_link_prefix(entry.title) if entry_link_kind(entry) else entry.title
+        return f"{icon} {title}".strip() if icon else title
 
     @staticmethod
     def _entry_icon(entry: CalendarEntry) -> str:
@@ -6921,7 +7088,7 @@ class MainWindow(QMainWindow):
     def _flush_current_settings_to_repository(self) -> None:
         """Flushes all current in-memory UI preferences to the repository and saves."""
         try:
-            self.repository.set_setting("theme", getattr(self, "theme_name", "light"))
+            self.repository.set_setting("theme", getattr(self, "theme_name", "warm"))
             self.repository.set_setting("sidebar_visible", "1" if getattr(self, "_sidebar_visible", True) else "0")
             self.repository.set_setting("topbar_visible", "1" if getattr(self, "_topbar_visible", True) else "0")
             self.repository.set_setting("hide_completed_on_calendar", "1" if getattr(self, "hide_completed_on_calendar", True) else "0")
@@ -7543,11 +7710,18 @@ class MainWindow(QMainWindow):
             )
             self._edit_entry(EntryType.SCHEDULE, new_entry)
 
-    def _open_settings(self, initial_tab: str = "general") -> None:
+    def _open_settings(self, initial_tab: str | None = None) -> None:
+        # 탭 윗줄의 [설정]은 지금 보고 있는 탭(캘린더·메모·문서·업무)의 설정 화면을 연다
+        if not isinstance(initial_tab, str) or not initial_tab:
+            initial_tab = {"calendar": "calendar", "memo": "memo", "doc": "doc", "work": "work"}.get(
+                self.current_page_name(), "general"
+            )
         # 환경설정은 캘린더 창에만 모달이라 업무/문서 화면의 [설정]은 계속 눌린다.
         # 이미 열려 있으면 새로 띄우지 않고 기존 창을 앞으로 가져온다.
         open_dialog = getattr(self, "_settings_dialog", None)
         if open_dialog is not None:
+            if initial_tab == "ai":  # 이미 열린 환경설정에서 [AI 설정]을 누르면 AI 페이지로
+                open_dialog.nav_list.setCurrentRow(8)
             open_dialog.raise_()
             open_dialog.activateWindow()
             return
@@ -8079,9 +8253,7 @@ class MainWindow(QMainWindow):
             # Build description: numbered fields without emoji icons
             desc_parts = []
             idx = 1
-            if title:
-                desc_parts.append(f"{idx}. 제목: {title}")
-                idx += 1
+            # 제목은 제목 칸에 들어가므로 내용에 다시 적지 않는다
             if department:
                 desc_parts.append(f"{idx}. 부서: {department}")
                 idx += 1
@@ -8783,7 +8955,8 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        self._remember_window_state()
+        # 최대화/복원 중의 크기 변경은 창 상태가 바뀐 뒤에 기록한다
+        QTimer.singleShot(0, self._remember_window_state)
         self._sync_topbar_sidebar_alignment()
         self._enforce_equal_calendar_cells()
         self._schedule_calendar_rerender()
@@ -8809,6 +8982,8 @@ class MainWindow(QMainWindow):
                 # 캘린더가 최소화될 때 작업 중이던 메모가 다른 외부 프로그램 창 뒤로 숨지 않도록 포그라운드 유지
                 QTimer.singleShot(0, self._maintain_memos_on_calendar_minimize)
                 QTimer.singleShot(50, self._maintain_memos_on_calendar_minimize)
+            if not self.isMaximized() and not self.isMinimized():
+                QTimer.singleShot(0, self._fix_unmaximized_size)
             QTimer.singleShot(0, self._remember_window_state)
             self._schedule_calendar_rerender()
         QTimer.singleShot(80, self._stabilize_first_layout)
@@ -8830,7 +9005,7 @@ class MainWindow(QMainWindow):
                 self.repository.set_setting("feature_intro_dismissed_v2", "0")
                 self.repository.save()
             if dialog.open_settings_requested:
-                QTimer.singleShot(100, self._open_settings)
+                QTimer.singleShot(100, lambda: self._open_settings("general"))
 
         dialog.finished.connect(_on_finished)
         dialog.show()

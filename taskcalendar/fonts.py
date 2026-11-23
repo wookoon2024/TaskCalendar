@@ -25,7 +25,7 @@ SCALE_OPTIONS: dict[str, float] = {
     "large": 1.15,
     "xlarge": 1.3,
 }
-DEFAULT_SCALE = "normal"
+DEFAULT_SCALE = "large"  # 기본 글자 크기: 크게(115%)
 
 # 선택한 글꼴에 없는 글자(이모지 등)를 위한 폴백
 FALLBACK_FAMILIES: tuple[str, ...] = ("Segoe UI Emoji", "Malgun Gothic", "Segoe UI")

@@ -812,7 +812,7 @@ class IconPickerPopup(QDialog):
         self.setWindowTitle("스티커 선택")
         self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setFixedSize(300, 360)
+        self.setFixedSize(300, 380)
         self.selected_icon: str | None = None
         self.selected_label: str = ""
         p = self.palette
@@ -865,20 +865,34 @@ class IconPickerPopup(QDialog):
         groups: list[tuple[str, str]] = [(c.get("id", ""), c.get("label", "")) for c in self._categories
                                          if any(st.get("category") == c.get("id") for st in self._stickers)]
         groups += [("__custom__", "내 스티커"), ("__emoji__", "이모지")]
-        cat_grid = QGridLayout()
-        cat_grid.setContentsMargins(0, 0, 0, 0)
-        cat_grid.setHorizontalSpacing(4)
-        cat_grid.setVerticalSpacing(4)
+        # 글자 폭대로 한 줄에 들어가는 만큼만 놓고 넘치면 다음 줄로 (칸 수를 고정하면 긴 이름이 겹친다)
+        cat_box = QVBoxLayout()
+        cat_box.setContentsMargins(0, 0, 0, 0)
+        cat_box.setSpacing(4)
         self._cat_buttons: dict[str, QPushButton] = {}
-        for i, (gid, label) in enumerate(groups):
+        avail_w = self.width() - 2 * 14 - 4
+        row_lay: QHBoxLayout | None = None
+        row_w = 0
+        for gid, label in groups:
             b = QPushButton(label)
             b.setObjectName("pickerCat")
             b.setCheckable(True)
             b.setCursor(Qt.PointingHandCursor)
             b.clicked.connect(lambda _=False, g=gid: self._show_group(g))
-            cat_grid.addWidget(b, i // 4, i % 4)
+            b.setStyleSheet(card.styleSheet())
+            b.ensurePolished()
+            w = b.sizeHint().width()
+            if row_lay is None or row_w + 4 + w > avail_w:
+                row_lay = QHBoxLayout()
+                row_lay.setContentsMargins(0, 0, 0, 0)
+                row_lay.setSpacing(4)
+                cat_box.addLayout(row_lay)
+                row_w = w
+            else:
+                row_w += 4 + w
+            row_lay.addWidget(b, 1)
             self._cat_buttons[gid] = b
-        layout.addLayout(cat_grid)
+        layout.addLayout(cat_box)
 
         self.hint = QLabel("")
         self.hint.setObjectName("pickerHint")
@@ -1635,6 +1649,8 @@ class EntryDialog(QDialog):
                 self.bg_color_combo.addItem(label, value)
             self.bg_color_combo.setCurrentIndex(max(0, self.bg_color_combo.findData(entry.bg_color if entry else "")))
             self.bg_color_combo.setFixedWidth(112)
+            # 기본 콤보 스타일(최소 22 + 위아래 여백 8 + 테두리)은 32px 라 30px 줄에서 아래가 잘린다
+            self.bg_color_combo.setStyleSheet("QComboBox { min-height: 20px; padding-top: 3px; padding-bottom: 3px; }")
             self.bg_color_combo.setFixedHeight(30)
             row0_layout.addWidget(self.bg_color_combo)
 
@@ -1657,8 +1673,8 @@ class EntryDialog(QDialog):
             self.start_date.setDisplayFormat("yyyy-MM-dd")
             self.start_date.setCalendarPopup(True)
             self.start_date.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-            self.start_date.setMinimumWidth(125)
-            self.start_date.setMaximumWidth(125)
+            self.start_date.setMinimumWidth(scale_px(125))
+            self.start_date.setMaximumWidth(scale_px(125))
             self.start_date.setFixedHeight(30)
             self.start_date.dateChanged.connect(self._refresh_repeat_details)
             when_row_layout.addWidget(self.start_date)
@@ -1666,8 +1682,8 @@ class EntryDialog(QDialog):
             self.start_time = OverwriteTimeEdit(_to_qtime(entry.start_time if entry else "", "09:00"))
             self.start_time.setDisplayFormat("HH:mm")
             self.start_time.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-            self.start_time.setMinimumWidth(65)
-            self.start_time.setMaximumWidth(65)
+            self.start_time.setMinimumWidth(scale_px(72))
+            self.start_time.setMaximumWidth(scale_px(72))
             self.start_time.setFixedHeight(30)
             when_row_layout.addWidget(self._step_field(self.start_time, 20))
 
@@ -1677,16 +1693,16 @@ class EntryDialog(QDialog):
             self.end_date.setDisplayFormat("yyyy-MM-dd")
             self.end_date.setCalendarPopup(True)
             self.end_date.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-            self.end_date.setMinimumWidth(125)
-            self.end_date.setMaximumWidth(125)
+            self.end_date.setMinimumWidth(scale_px(125))
+            self.end_date.setMaximumWidth(scale_px(125))
             self.end_date.setFixedHeight(30)
             when_row_layout.addWidget(self.end_date)
 
             self.end_time = OverwriteTimeEdit(_to_qtime(entry.end_time if entry else "", "18:00"))
             self.end_time.setDisplayFormat("HH:mm")
             self.end_time.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-            self.end_time.setMinimumWidth(65)
-            self.end_time.setMaximumWidth(65)
+            self.end_time.setMinimumWidth(scale_px(72))
+            self.end_time.setMaximumWidth(scale_px(72))
             self.end_time.setFixedHeight(30)
             when_row_layout.addWidget(self._step_field(self.end_time, 20))
 
@@ -1975,8 +1991,9 @@ class EntryDialog(QDialog):
         icon_val = getattr(self, "_selected_icon", "")
         if not icon_val:
             self.sticker_btn.setIcon(QIcon())
-            self.sticker_btn.setText("🎨 스티커 선택...")
-            self.sticker_btn.setStyleSheet("text-align: center; padding: 4px 8px; font-size: 11px;")
+            # 이모지가 섞이면 줄 높이가 달라져 글자가 위로 뜬다 → 글자만 쓰고 위아래 여백은 0
+            self.sticker_btn.setText("스티커 선택…")
+            self.sticker_btn.setStyleSheet("text-align: center; padding: 0px 8px; font-size: 12px;")
             self.sticker_btn.setFixedWidth(115)
             self.sticker_btn.setToolTip("스티커 선택")
             self.sticker_clear_btn.hide()
@@ -3578,6 +3595,10 @@ class EntryDialog(QDialog):
         self._debounced_save_memo_geometry(250)
 
     def _start_window_drag(self, global_pos: QPoint) -> None:
+        # 제목을 눌러 옮길 때도 본문의 이미지·글자 선택은 푼다
+        editor = getattr(self, "description_input", None)
+        if editor is not None and hasattr(editor, "clear_image_selection"):
+            editor.clear_image_selection()
         self._drag_position = global_pos - self.frameGeometry().topLeft()
         self._drag_origin = self.pos()
         self._drag_session = _DragSnapSession(self)
@@ -3860,6 +3881,10 @@ class EntryDialog(QDialog):
                 event.accept()
                 return
             if event.button() == Qt.MouseButton.LeftButton:
+                # 편집 영역 바깥(머리줄·아래 띠)을 누르면 이미지·글자 선택을 푼다
+                editor = getattr(self, "description_input", None)
+                if editor is not None and hasattr(editor, "clear_image_selection"):
+                    editor.clear_image_selection()
                 r_dir = self._get_memo_resize_direction(event.globalPosition().toPoint())
                 if r_dir:
                     self._resize_dir = r_dir
@@ -6161,7 +6186,7 @@ class SettingsNavDelegate(QStyledItemDelegate):
             painter.drawRoundedRect(opt.rect.adjusted(2, 2, -2, -2), 6, 6)
 
         # 2. 텍스트
-        weight = QFont.Weight.Bold.value if is_sel else QFont.Weight.DemiBold.value
+        weight = QFont.Weight.Normal.value  # 선택 여부와 상관없이 보통 굵기 (선택은 바탕색으로 표시)
         font = make_ui_font(13, weight=weight)
         painter.setFont(font)
         text_color = self.palette.get("text", "#1F2328")
@@ -6174,6 +6199,19 @@ class SettingsNavDelegate(QStyledItemDelegate):
 
 
 class SettingsDialog(QDialog):
+    @staticmethod
+    def _scroll_page(page: QWidget) -> QScrollArea:
+        """설정 화면 한 장을 세로 스크롤 영역에 넣는다 (글자를 키워도 아래 내용이 눌려 잘리지 않게)."""
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        area.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        area.viewport().setAutoFillBackground(False)
+        page.setAutoFillBackground(False)
+        area.setWidget(page)
+        return area
+
     def __init__(
         self,
         parent,
@@ -6246,8 +6284,8 @@ class SettingsDialog(QDialog):
         self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.WindowCloseButtonHint)
         self.setWindowTitle("환경설정")
         self.setWindowIcon(_dialog_icon())
-        self.resize(730, 530)
-        self.setFixedWidth(730)
+        self.resize(scale_px(730), scale_px(560))
+        self.setFixedWidth(scale_px(730))  # 글꼴 배율만큼 넓혀야 안내 글이 잘리지 않는다
         self.setStyleSheet(dialog_stylesheet(self.palette))
 
         root = QVBoxLayout(self)
@@ -6265,7 +6303,7 @@ class SettingsDialog(QDialog):
         title_row.addWidget(ver_badge)
         title_row.addStretch(1)
         title_box.addLayout(title_row)
-        subtitle = QLabel("기본, 캘린더, 메모, 업무, 스킨, 단축키, 데이터 설정을 여기에서 관리합니다.")
+        subtitle = QLabel("기본, 캘린더, 메모, 문서, 업무, 스킨, 단축키, 데이터, AI 설정을 여기에서 관리합니다.")
         subtitle.setObjectName("subtitle")
         title_box.addWidget(subtitle)
         root.addLayout(title_box)
@@ -6290,6 +6328,7 @@ class SettingsDialog(QDialog):
             ("스킨", 5),
             ("단축키", 6),
             ("데이터", 7),
+            ("AI", 8),
         ]
         for label, idx in items:
             item = QListWidgetItem(label)
@@ -6609,7 +6648,8 @@ class SettingsDialog(QDialog):
             ("xlarge", "아주 크게"),
         ):
             self.ui_font_scale_combo.addItem(
-                f"{scale_label_text} ({int(SCALE_OPTIONS[scale_key_name] * 100)}%)",
+                f"{scale_label_text} ({round(SCALE_OPTIONS[scale_key_name] * 100)}%)"
+                + (" · 기본" if scale_key_name == DEFAULT_SCALE else ""),
                 scale_key_name,
             )
         scale_index = self.ui_font_scale_combo.findData(ui_font_scale)
@@ -7291,9 +7331,8 @@ class SettingsDialog(QDialog):
         chrome_layout.addLayout(chrome_title_layout)
 
         chrome_desc = QLabel(
-            "인터넷 서핑 또는 웹 업무 화면에서 드래그한 텍스트나 기사, 현재 웹페이지를\n"
-            "바로업무의 일정 / 업무 / 메모로 마우스 우클릭 한 번으로 즉시 전송할 수 있는 전용 확장 프로그램입니다.\n"
-            "(전용 단축키: Ctrl + Shift + K)"
+            "웹 화면에서 드래그한 글이나 지금 보는 페이지를 마우스 우클릭 한 번으로 "
+            "바로업무의 일정·업무·메모로 보내는 확장 프로그램입니다. (단축키: Ctrl + Shift + K)"
         )
         chrome_desc.setObjectName("subtitle")
         chrome_desc.setWordWrap(True)
@@ -7301,8 +7340,11 @@ class SettingsDialog(QDialog):
 
         # 안내 가이드 박스
         guide_box = QFrame()
+        guide_box.setObjectName("chromeGuideBox")
+        # QLabel 도 QFrame 이라 이름 없이 'QFrame' 으로 주면 안쪽 글줄마다 점선 테두리가 생겨 잘려 보인다
         guide_box.setStyleSheet(f"""
-            QFrame {{
+            QLabel {{ background: transparent; border: none; }}
+            QFrame#chromeGuideBox {{
                 background-color: {self.palette.get("panel_alt", "#F8FAFC")};
                 border: 1px dashed {self.palette.get("line", "#CBD5E0")};
                 border-radius: 6px;
@@ -7311,21 +7353,21 @@ class SettingsDialog(QDialog):
         guide_layout = QVBoxLayout(guide_box)
         guide_layout.setContentsMargins(12, 10, 12, 10)
         guide_layout.setSpacing(6)
-        guide_title = QLabel("📌 간편 등록 방법:")
-        guide_title.setStyleSheet(f"font-weight: 600; color: {self.palette.get('text', '#1F2328')}; font-size: 11px;")
+        guide_title = QLabel("간편 등록 방법")
+        guide_title.setStyleSheet(f"font-weight: 600; color: {self.palette.get('text', '#1F2328')}; font-size: 12px; background: transparent; border: none;")
         guide_layout.addWidget(guide_title)
 
-        step1 = QLabel("1️⃣ [크롬 브라우저 실행] 버튼 클릭 ➔ 크롬 확장 관리자 창(chrome://extensions) 열기")
+        step1 = QLabel("1. [크롬 열기]를 눌러 크롬 확장 관리자(chrome://extensions)를 엽니다.")
         step1.setObjectName("muted")
         step1.setWordWrap(True)
         guide_layout.addWidget(step1)
 
-        step2 = QLabel("2️⃣ 크롬 창 우측 상단의 [개발자 모드] 스위치를 켭니다 (ON).")
+        step2 = QLabel("2. 크롬 창 오른쪽 위의 [개발자 모드]를 켭니다.")
         step2.setObjectName("muted")
         step2.setWordWrap(True)
         guide_layout.addWidget(step2)
 
-        step3 = QLabel("3️⃣ [확장프로그램 폴더 열기] 버튼 클릭 ➔ chrome_extension.zip 압축을 푼 폴더를 크롬 창으로 드래그하면 설치 완료!")
+        step3 = QLabel("3. [확장 폴더 열기]를 눌러 chrome_extension.zip 을 푼 폴더를 크롬 창으로 끌어다 놓으면 설치됩니다.")
         step3.setObjectName("muted")
         step3.setWordWrap(True)
         guide_layout.addWidget(step3)
@@ -7337,20 +7379,20 @@ class SettingsDialog(QDialog):
         chrome_btn_row.setContentsMargins(0, 4, 0, 0)
         chrome_btn_row.setSpacing(8)
 
-        btn_auto_chrome = QPushButton("🌐 크롬 브라우저 실행")
+        btn_auto_chrome = QPushButton("크롬 열기")
         btn_auto_chrome.setObjectName("primary")
         btn_auto_chrome.setFixedHeight(32)
         btn_auto_chrome.setToolTip("Chrome 브라우저 확장 관리자 페이지(chrome://extensions)를 엽니다.")
         btn_auto_chrome.clicked.connect(self._open_chrome_extension_setup)
         chrome_btn_row.addWidget(btn_auto_chrome)
 
-        btn_open_chrome_dir = QPushButton("📁 확장프로그램 폴더 열기")
+        btn_open_chrome_dir = QPushButton("확장 폴더 열기")
         btn_open_chrome_dir.setFixedHeight(32)
         btn_open_chrome_dir.setToolTip("확장 프로그램 파일(chrome_extension.zip)이 있는 프로그램 폴더를 엽니다.")
         btn_open_chrome_dir.clicked.connect(self._open_chrome_extension_folder)
         chrome_btn_row.addWidget(btn_open_chrome_dir)
 
-        btn_browser_memo = QPushButton("📝 브라우저 메모 관리")
+        btn_browser_memo = QPushButton("브라우저 메모 관리")
         btn_browser_memo.setFixedHeight(32)
         btn_browser_memo.setToolTip("웹 서핑 중 저장된 브라우저 페이지 메모를 확인/편집하고 백업/복원(내보내기/가져오기)합니다.")
         btn_browser_memo.clicked.connect(self._open_browser_memo_manager)
@@ -7449,14 +7491,20 @@ class SettingsDialog(QDialog):
 
         # 페이지들을 요청된 순서대로 스택 위젯에 등록:
         # 0: 기본, 1: 캘린더, 2: 메모, 3: 문서, 4: 업무, 5: 스킨, 6: 단축키, 7: 데이터
-        self.pages.addWidget(page_general)
-        self.pages.addWidget(page_calendar)
-        self.pages.addWidget(page_memo)
-        self.pages.addWidget(page_doc)
-        self.pages.addWidget(page_work)
-        self.pages.addWidget(page_skin)
-        self.pages.addWidget(page_shortcuts)
-        self.pages.addWidget(page_data)
+        self.pages.addWidget(self._scroll_page(page_general))
+        self.pages.addWidget(self._scroll_page(page_calendar))
+        self.pages.addWidget(self._scroll_page(page_memo))
+        self.pages.addWidget(self._scroll_page(page_doc))
+        self.pages.addWidget(self._scroll_page(page_work))
+        self.pages.addWidget(self._scroll_page(page_skin))
+        self.pages.addWidget(self._scroll_page(page_shortcuts))
+        self.pages.addWidget(self._scroll_page(page_data))
+
+        # Page 8: AI 연결 (예전 단독 [AI 설정] 창을 환경설정 안으로 옮김, [적용] 때 함께 저장)
+        from taskcalendar.ai_assistant import AISettingsPanel
+
+        self.ai_panel = AISettingsPanel()
+        self.pages.addWidget(self._scroll_page(self.ai_panel))
 
         body_layout.addWidget(self.pages, 1)
         root.addLayout(body_layout, 1)
@@ -7489,6 +7537,8 @@ class SettingsDialog(QDialog):
             self.nav_list.setCurrentRow(6)
         elif initial_tab == "data":
             self.nav_list.setCurrentRow(7)
+        elif initial_tab == "ai":
+            self.nav_list.setCurrentRow(8)
         else:
             self.nav_list.setCurrentRow(0)
 
@@ -7635,6 +7685,8 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(self, "단축키 중복", "캘린더, 메모, 문서, 업무 단축키는 서로 달라야 합니다.")
             self.nav_list.setCurrentRow(6)
             return
+
+        self.ai_panel.save()  # 바뀐 것이 있을 때만 저장
 
         selected_task_statuses = [
             st for st, cb in getattr(self, "task_status_checks", {}).items() if cb.isChecked()
@@ -8232,7 +8284,7 @@ class SettingsDialog(QDialog):
             "크롬 브라우저가 실행되었습니다!\n\n"
             "【간편 등록 방법】\n"
             "1. 크롬 확장 관리자(chrome://extensions) 우측 상단의 [개발자 모드]를 켭니다.\n"
-            "2. 환경설정의 [📁 확장프로그램 폴더 열기] 버튼을 누릅니다.\n"
+            "2. 환경설정의 [확장 폴더 열기] 버튼을 누릅니다.\n"
             "3. 열린 폴더에서 chrome_extension.zip 압축을 푼 폴더를 크롬 창으로 끌어다 놓으세요.",
         )
 
@@ -9792,8 +9844,8 @@ class WelcomeFeatureIntroDialog(QDialog):
   · 웹에서 문서나 기사 텍스트를 드래그한 뒤 마우스 우클릭하면
     바로업무로 바로 보낼 수 있습니다.
   · 전용 단축키는 Ctrl + Shift + K 입니다.
-  · 설치는 [크롬 브라우저 실행] → [개발자 모드 켜기] →
-    [확장프로그램 폴더 열기]로 압축을 풀어 드래그하면 끝납니다.
+  · 설치는 [크롬 열기] → [개발자 모드 켜기] →
+    [확장 폴더 열기]로 압축을 풀어 드래그하면 끝납니다.
   · 웹에서 가져온 내용을 문서로 등록하면 출처 URL도 함께 남습니다.
 
 <b>□ 다른 기능과 함께 쓰기</b>

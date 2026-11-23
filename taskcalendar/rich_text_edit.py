@@ -69,6 +69,18 @@ class RichTextEdit(QTextEdit):
             return False
         return True
 
+    def clear_image_selection(self) -> None:
+        """이미지 선택(크기 조절 손잡이 + 파란 선택 영역)을 푼다. 메모 머리줄 등 바깥을 눌렀을 때 쓴다."""
+        had = self._selected_cursor is not None
+        self._selected_cursor = None
+        self._drag_handle = None
+        cursor = self.textCursor()
+        if cursor.hasSelection():
+            cursor.clearSelection()
+            self.setTextCursor(cursor)
+        if had:
+            self.viewport().update()
+
     def _on_text_changed(self) -> None:
         if self._selected_cursor and not self._is_valid_image_cursor(self._selected_cursor):
             self._selected_cursor = None

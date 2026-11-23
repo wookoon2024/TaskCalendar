@@ -633,10 +633,9 @@ class RhwpEditorWidget(QWidget):
         dlg.exec()
 
     def _open_ai_settings(self) -> None:
-        """AI 연동 설정 대화상자 열기"""
-        from taskcalendar.ai_assistant import AISettingsDialog
-        dlg = AISettingsDialog(self, palette=self.palette)
-        dlg.exec()
+        """AI 연동 설정 열기 (환경설정의 'AI' 페이지)"""
+        from taskcalendar.ai_assistant import open_ai_settings
+        open_ai_settings(self, self.palette)
 
     def open_ai_chat(self) -> None:
         """AI 대화하기 플로팅 DIV 열기"""

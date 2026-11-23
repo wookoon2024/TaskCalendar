@@ -83,7 +83,7 @@ def get_dialog_palette(parent=None, repository=None, main_window=None) -> dict[s
         if isinstance(p, dict) and p.get("bg"):
             return p
     if repository:
-        t = repository.get_setting("theme", "light")
+        t = repository.get_setting("theme", "warm")
         if t in THEMES:
             return THEMES[t]
     return THEMES["light"]
@@ -356,47 +356,7 @@ def reply_due_info(reply_due, reply_time: str, is_done: bool, today: date | None
     return dday, "normal", f"회신기한 {full} — {days}일 남았습니다"
 
 
-_INK_CACHE: dict[tuple[str, str], tuple[int, int]] = {}
-
-
-def _text_ink_span(font: QFont, text: str) -> tuple[int, int]:
-    """글자를 실제로 그려 보고 잉크의 (위, 아래) 를 기준선 기준으로 잰다. 글꼴 힌팅까지 반영됨."""
-    key = (font.key(), text)
-    if key in _INK_CACHE:
-        return _INK_CACHE[key]
-    fm = QFontMetrics(font)
-    w = max(4, fm.horizontalAdvance(text) + 8)
-    h = fm.height() + 8
-    img = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
-    img.fill(0)
-    p = QPainter(img)
-    p.setFont(font)
-    p.setPen(QColor("#000000"))
-    base = 4 + fm.ascent()
-    p.drawText(QPointF(4, base), text)
-    p.end()
-    top, bottom = None, None
-    for y in range(h):
-        for x in range(w):
-            if (img.pixel(x, y) >> 24) & 0xFF > 60:
-                if top is None:
-                    top = y
-                bottom = y
-                break
-    if top is None:
-        span = (-fm.ascent(), 0)
-    else:
-        span = (top - base, bottom + 1 - base)
-    _INK_CACHE[key] = span
-    return span
-
-
-def draw_text_centered(painter, fm: QFontMetrics, rect: QRectF, text: str) -> None:
-    """실제 그려지는 글자 모양 기준으로 위아래·좌우 여백이 같게 가운데에 그린다."""
-    top, bottom = _text_ink_span(painter.font(), text)
-    x = rect.center().x() - fm.horizontalAdvance(text) / 2
-    baseline = round(rect.center().y() - (top + bottom) / 2)
-    painter.drawText(QPointF(x, baseline), text)
+from taskcalendar.ui_common import draw_text_centered  # noqa: E402 (글자 잉크 기준 가운데 그리기)
 
 
 class RowHoverDelegate(QStyledItemDelegate):
@@ -4044,6 +4004,29 @@ class TaskManagerDialog(QDialog):
 
         return True
 
+    def select_and_highlight_tasks(self, entry_ids: list[str]) -> int:
+        """여러 문서를 한꺼번에 골라 보여 준다 (캘린더의 '문서 N건' 에서 넘어올 때).
+        필터 때문에 하나라도 안 보이면 필터를 전체로 되돌린다. 고른 개수를 돌려준다."""
+        ids = [i for i in entry_ids if i]
+        if not ids:
+            return 0
+        shown = {t.entry_id for t in self._displayed_tasks}
+        if not set(ids) <= shown:
+            self._reset_filters_for_reveal()
+            self._apply_filters()
+        rows = [r for r, t in enumerate(self._displayed_tasks) if t.entry_id in set(ids)]
+        if not rows:
+            return 0
+        self.table.clearSelection()
+        self.table.setCurrentCell(rows[0], 0)
+        model = self.table.model()
+        for r in rows:
+            self.table.selectionModel().select(
+                model.index(r, 0), QItemSelectionModel.Select | QItemSelectionModel.Rows
+            )
+        self.table.scrollToItem(self.table.item(rows[0], 0), QAbstractItemView.ScrollHint.PositionAtCenter)
+        return len(rows)
+
     def _reveal_task_row(self, entry_id: str) -> bool:
         """현재 표시 중인 목록에서 entry_id 행을 선택. 있으면 True."""
         for r, t in enumerate(self._displayed_tasks):
@@ -4080,6 +4063,7 @@ class TaskManagerDialog(QDialog):
         self.search_input.blockSignals(True)
         self.search_input.clear()
         self.search_input.blockSignals(False)
+        self._search_query = ""  # 글자칸만 비우면 걸려 있던 검색 조건이 남는다
         if hasattr(self, "paging_combo"):
             self.paging_combo.blockSignals(True)
             p_idx = self.paging_combo.findText("전체")

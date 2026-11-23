@@ -15,7 +15,7 @@ DONE_STATUS = "완료"
 
 DEFAULTS: dict[str, str] = {
     "doc_reply_auto_calendar": "1",          # 회신기한을 넣으면 '캘린더에 등록' 을 기본 체크
-    "doc_reply_title_format": "[문서] {제목} 회신",
+    "doc_reply_title_format": "{제목} 회신",          # 문서 연결은 달력에서 그림으로 표시
     "doc_reply_alert_offsets": "1,0",        # 며칠 전에 알릴지 (0 = 당일)
     "doc_reply_alert_time": "09:00",
     "doc_reply_quick_buttons": "0,1,3,7,14,1m",
@@ -28,6 +28,8 @@ _SHOWN_KEY = "doc_reply_alert_shown"
 def load_settings(repository) -> dict[str, str]:
     values = {key: repository.get_setting(key, default) or default for key, default in DEFAULTS.items()}
     # 예전 기본값('+N일' 누적 방식 시절)이 저장돼 있으면 새 기본값(당일 포함)으로 바꿔 보여 준다.
+    if values["doc_reply_title_format"].strip() == "[문서] {제목} 회신":  # 예전 기본값 → 새 기본값
+        values["doc_reply_title_format"] = DEFAULTS["doc_reply_title_format"]
     if values["doc_reply_quick_buttons"].replace(" ", "") == "1,3,7,14,1m":
         values["doc_reply_quick_buttons"] = DEFAULTS["doc_reply_quick_buttons"]
     return values
