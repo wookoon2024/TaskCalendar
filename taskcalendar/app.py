@@ -90,33 +90,9 @@ def _parse_query_params_to_entry_data(action: str, query_string: str) -> dict:
 
 
 def _parse_protocol_url(argv: list[str]) -> dict | None:
-    """Parse taskcalendar:// URL or CLI arguments (--import-work, --attach-work)."""
+    """Parse taskcalendar:// URL (브라우저 확장 연동)."""
     if len(argv) < 2:
         return None
-
-    # 1. Check for Explorer context menu CLI flags
-    for i in range(1, len(argv)):
-        arg = argv[i]
-        if arg == "--import-work" and i + 1 < len(argv):
-            return {
-                "action": "import_work",
-                "file_path": argv[i + 1].strip('"'),
-            }
-        elif arg == "--attach-work" and i + 1 < len(argv):
-            return {
-                "action": "attach_work",
-                "file_path": argv[i + 1].strip('"'),
-            }
-        elif arg == "--import-work-folder" and i + 1 < len(argv):
-            return {
-                "action": "import_work_folder",
-                "folder_path": argv[i + 1].strip('"'),
-            }
-        elif arg == "--attach-work-folder" and i + 1 < len(argv):
-            return {
-                "action": "attach_work_folder",
-                "folder_path": argv[i + 1].strip('"'),
-            }
 
     # 2. Check for taskcalendar:// protocol URL
     for arg in argv[1:]:
@@ -243,8 +219,10 @@ def run() -> None:
     from PySide6.QtCore import QTimer
     from taskcalendar import fonts
     from taskcalendar.desktop_services import (
+        default_doc_shortcut,
         default_memo_shortcut,
         default_shortcut,
+        default_work_shortcut,
         is_startup_enabled,
         set_startup_enabled,
     )
@@ -263,7 +241,12 @@ def run() -> None:
     if not icon.isNull():
         app.setWindowIcon(icon)
 
-    from taskcalendar.migration import cleanup_database_paths, migrate_to_data_root
+    try:
+        from taskcalendar.migration import cleanup_database_paths, migrate_to_data_root
+    except ImportError:
+        # 혹시 구버전 migration.py가 있는 환경 대비 안전 Fallback
+        from taskcalendar.migration import migrate_to_data_root
+        cleanup_database_paths = None
     from taskcalendar.paths import db_path, runtime_root
 
     # 기존 데이터 구조가 있다면 새 data/ 계층 구조로 안전하게 1회 자동 마이그레이션
@@ -275,18 +258,35 @@ def run() -> None:
     target_db = db_path()
     target_db.parent.mkdir(parents=True, exist_ok=True)
     repository = EncryptedRepository(target_db)
-    cleanup_database_paths(repository)
+    if cleanup_database_paths is not None:
+        cleanup_database_paths(repository)
+    else:
+        try:
+            repository.migrate_work_attachments_into_work_tree()
+            repository.cleanup_duplicate_work_categories()
+        except Exception as e:
+            logger.debug("Work attachments DB path migration error: %s", e)
 
-    if not repository.get_setting("toggle_shortcut"):
-        repository.set_setting("toggle_shortcut", default_shortcut())
-    if not repository.get_setting("memo_toggle_shortcut"):
-        repository.set_setting("memo_toggle_shortcut", default_memo_shortcut())
-    if not repository.get_setting("auto_start"):
-        repository.set_setting("auto_start", "1")
-    desired_auto_start = repository.get_setting("auto_start", "1") != "0"
-    set_startup_enabled(desired_auto_start)
-    repository.set_setting("auto_start", "1" if is_startup_enabled() else "0")
-    repository.save()
+    settings_dirty = False
+    for key, default_val in (
+        ("toggle_shortcut", default_shortcut()),
+        ("memo_toggle_shortcut", default_memo_shortcut()),
+        ("doc_toggle_shortcut", default_doc_shortcut()),
+        ("work_toggle_shortcut", default_work_shortcut()),
+        ("theme", "warm"),
+        ("ui_font_family", fonts.DEFAULT_FAMILY),
+        ("ui_font_scale", fonts.DEFAULT_SCALE),
+    ):
+        if not repository.get_setting(key):
+            repository.set_setting(key, default_val)
+            settings_dirty = True
+    # 자동 실행은 사용자가 정한 경우에만 맞춘다. 처음 실행(값 없음)이면 창이 뜬 뒤 한 번 물어본다.
+    auto_start_choice = repository.get_setting("auto_start", "")
+    if auto_start_choice in ("0", "1"):
+        if (auto_start_choice == "1") != is_startup_enabled():
+            set_startup_enabled(auto_start_choice == "1")
+    if settings_dirty:
+        repository.save()
 
     # 저장된 글꼴/크기 설정을 UI를 만들기 전에 반영
     fonts.set_ui_font(
@@ -299,14 +299,11 @@ def run() -> None:
     # Start IPC server for receiving data from Chrome extension
     ipc_server = _start_local_server(window)
 
-    # Register protocol handler and Windows Explorer context menus (if enabled by user)
-    from taskcalendar.desktop_services import (
-        register_explorer_context_menus,
-        register_protocol_handler,
-    )
+    # 브라우저 확장 연동(taskcalendar://) 등록. 탐색기 우클릭 메뉴 기능은 없앴으므로 예전에 등록된 메뉴를 정리한다.
+    from taskcalendar.desktop_services import register_protocol_handler
+
     register_protocol_handler()
-    if repository.get_setting("work_enable_context_menu", "0") == "1":
-        register_explorer_context_menus()
+    _cleanup_old_explorer_menus(repository)
 
     # 예전 실행 파일(바로업무.exe)이 같은 폴더에 남아 있으면 실행되지 않게 이름을 바꾸고, 바로가기를 이 exe 로 바꾼다
     try:
@@ -328,4 +325,47 @@ def run() -> None:
         pass
     window.raise_()
     window.activateWindow()
+    if auto_start_choice not in ("0", "1"):
+        QTimer.singleShot(800, lambda: _ask_auto_start_once(window, repository))
     app.exec()
+
+
+def _cleanup_old_explorer_menus(repository) -> None:
+    """예전 버전이 등록한 탐색기 우클릭 메뉴를 지운다. 윈도우 11 메뉴 방식은 바로업무가 켰다고 기록된 경우에만 되돌린다
+    (반디집 등 다른 프로그램이 켠 설정은 건드리지 않음)."""
+    from taskcalendar.desktop_services import set_win11_classic_menu, unregister_explorer_context_menus
+
+    try:
+        unregister_explorer_context_menus()
+        changed = False
+        if repository.get_setting("work_enable_context_menu", "") not in ("", "0"):
+            repository.set_setting("work_enable_context_menu", "0")
+            changed = True
+        if repository.get_setting("win11_classic_menu_by_app", "") == "1":
+            set_win11_classic_menu(False)
+            repository.set_setting("win11_classic_menu_by_app", "")
+            changed = True
+        if changed:
+            repository.save()
+    except Exception:
+        logger.debug("old explorer menu cleanup failed", exc_info=True)
+
+
+def _ask_auto_start_once(window, repository) -> None:
+    """처음 실행 때 한 번만: 윈도우 시작 시 자동 실행 여부를 묻는다(동의 없이 등록하지 않음)."""
+    from PySide6.QtWidgets import QMessageBox
+    from taskcalendar.desktop_services import set_startup_enabled
+
+    answer = QMessageBox.question(
+        window,
+        "자동 실행",
+        "윈도우를 시작할 때 바로업무를 자동으로 실행할까요?\n\n"
+        "일정 알림을 놓치지 않으려면 켜 두는 것을 권장합니다.\n"
+        "나중에 [설정] → [기본]에서 언제든 바꿀 수 있습니다.",
+        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        QMessageBox.StandardButton.Yes,
+    )
+    enabled = answer == QMessageBox.StandardButton.Yes
+    ok = set_startup_enabled(enabled)
+    repository.set_setting("auto_start", "1" if (enabled and ok) else "0")
+    repository.save()

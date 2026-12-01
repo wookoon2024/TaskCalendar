@@ -241,10 +241,13 @@ def migrate_to_data_root() -> None:
     root_att = root / "attachments"
     old_tpl_dir = root / "업무 템플릿"
 
-    # 실제 구버전 폴더가 존재하는지 확인하여 필요할 때만 프로그레스 창을 표시
+    # 이미 data/db/taskcalendar.db.enc 가 정상 존재하면 구버전 db/ 폴더는 단순 백업 잔여물이므로
+    # 매 부팅마다 마이그레이션을 반복 트리거하지 않는다.
+    new_db_exists = db_path().exists()
+    legacy_candidates = (old_work_dir, root_att, old_tpl_dir) if new_db_exists else (old_db_dir, old_work_dir, root_att, old_tpl_dir)
     has_legacy = any(
         d.exists() and d.is_dir() and d.resolve() != d_root.resolve() and any(d.iterdir())
-        for d in (old_db_dir, old_work_dir, root_att, old_tpl_dir)
+        for d in legacy_candidates
     )
     prog_state = []
     if has_legacy:

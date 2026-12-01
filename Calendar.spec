@@ -17,7 +17,10 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['tkinter', '_tkinter', 'tcl', 'numpy', 'scipy', 'matplotlib', 'PySide6.QtQuick', 'PySide6.QtQml', 'PySide6.QtVirtualKeyboard', 'PySide6.QtPdf', 'PySide6.QtOpenGL', 'lxml', 'bs4', 'soupsieve'],
+    excludes=['tkinter', '_tkinter', 'tcl', 'numpy', 'scipy', 'matplotlib', 'PySide6.QtQuick', 'PySide6.QtQml', 'PySide6.QtVirtualKeyboard', 'PySide6.QtPdf', 'PySide6.QtOpenGL', 'lxml', 'bs4', 'soupsieve',
+              # 법령 검색·AI 기능 제거로 인터넷 통신이 없으므로 OpenSSL 과 통신 라이브러리를 넣지 않는다
+              'ssl', '_ssl', '_hashlib', 'requests', 'urllib3', 'certifi', 'truststore', 'h2', 'hpack', 'hyperframe',
+              'brotli', 'idna', 'charset_normalizer', 'chardet', 'cryptography', 'cffi', '_cffi_backend', 'pycparser'],
     noarchive=False,
     optimize=1,
 )
@@ -32,6 +35,16 @@ _unneeded_binaries = {
     'qwbmp.dll',
 }
 a.binaries = [x for x in a.binaries if not any(ub in x[0].lower() for ub in _unneeded_binaries)]
+# Qt 의 OpenSSL 백엔드 플러그인과, 그것 때문에 PATH(예: Git for Windows)에서 딸려 들어오던
+# 외부 OpenSSL DLL(libssl-3-x64.dll / libcrypto-3-x64.dll)은 뺀다. Qt 는 윈도우 기본 보안(Schannel)으로 동작한다.
+# 파이썬 자체의 libssl-3.dll / libcrypto-3.dll 도 뺀다 (법령 검색·AI 기능 제거로 https 통신이 없음).
+a.binaries = [
+    x for x in a.binaries
+    if not (
+        x[0].replace(chr(92), '/').lower().endswith(('libssl-3-x64.dll', 'libcrypto-3-x64.dll', 'libssl-3.dll', 'libcrypto-3.dll', 'qopensslbackend.dll'))
+        or 'mingw64' in str(x[1]).lower()
+    )
+]
 # QtQuick/QML 은 사용하지 않는다. PySide6 버전에 따라 qml 폴더(수천 개 파일)가 딸려 들어와
 # onefile 실행 시 압축 해제 실패(Failed to extract entry ... qml)의 원인이 되므로 명시적으로 뺀다.
 a.datas = [x for x in a.datas if not x[0].replace(chr(92), '/').lower().startswith('pyside6/qml/')]

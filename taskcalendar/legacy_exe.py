@@ -10,10 +10,9 @@ v2.2.0 부터 실행 파일 이름이 calendar.exe 로 바뀌었다 (브라우�
 """
 from __future__ import annotations
 
-import base64
+import ctypes
 import logging
 import os
-import subprocess
 from datetime import datetime
 from pathlib import Path
 
@@ -68,7 +67,7 @@ def default_shortcut_dirs() -> list[tuple[Path, bool]]:
 
 
 def _candidate_shortcuts(dirs: list[tuple[Path, bool]]) -> list[Path]:
-    """바로업무 이름이 들어 있는 .lnk 만 고른다 (모든 바로가기를 PowerShell 로 열지 않도록)."""
+    """바로업무 이름이 들어 있는 .lnk 만 고른다 (모든 바로가기를 열어 보지 않도록)."""
     found: list[Path] = []
     for folder, recursive in dirs:
         try:
@@ -87,44 +86,80 @@ def _candidate_shortcuts(dirs: list[tuple[Path, bool]]) -> list[Path]:
     return found
 
 
-def _ps_quote(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
+# ---- 바로가기(.lnk) 읽기·쓰기: 윈도우 기본 COM(IShellLink)을 ctypes 로 직접 호출 ----
+# (예전에는 외부 스크립트 프로세스를 숨겨 실행했는데, 백신·EDR 에 의심 행위로 탐지될 수 있어
+#  외부 프로세스 없이 처리하도록 바꿈)
+class _GUID(ctypes.Structure):
+    _fields_ = [("d1", ctypes.c_ulong), ("d2", ctypes.c_ushort), ("d3", ctypes.c_ushort), ("d4", ctypes.c_ubyte * 8)]
+
+    def __init__(self, text: str) -> None:
+        super().__init__()
+        ctypes.oledll.ole32.CLSIDFromString(ctypes.c_wchar_p(text), ctypes.byref(self))
+
+
+_CLSID_ShellLink = "{00021401-0000-0000-C000-000000000046}"
+_IID_IShellLinkW = "{000214F9-0000-0000-C000-000000000046}"
+_IID_IPersistFile = "{0000010B-0000-0000-C000-000000000046}"
+_HR = ctypes.c_long
+
+
+def _vcall(obj: ctypes.c_void_p, index: int, argtypes: tuple, *args) -> int:
+    """COM 인터페이스 vtable 의 index 번째 메서드 호출."""
+    vtbl = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+    fn = ctypes.WINFUNCTYPE(_HR, ctypes.c_void_p, *argtypes)(vtbl[index])
+    return fn(obj, *args)
+
+
+def _release(obj: ctypes.c_void_p) -> None:
+    if obj:
+        vtbl = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtbl[2])(obj)
+
+
+def _retarget_one(lnk: Path, old_targets: set[str], new_target: Path) -> bool:
+    """바로가기 하나: 대상이 old_targets 중 하나면 new_target 으로 바꾸고 True."""
+    ole32 = ctypes.oledll.ole32
+    link = ctypes.c_void_p()
+    pf = ctypes.c_void_p()
+    try:
+        ole32.CoCreateInstance(ctypes.byref(_GUID(_CLSID_ShellLink)), None, 1, ctypes.byref(_GUID(_IID_IShellLinkW)), ctypes.byref(link))
+        _vcall(link, 0, (ctypes.c_void_p, ctypes.c_void_p), ctypes.byref(_GUID(_IID_IPersistFile)), ctypes.byref(pf))  # QueryInterface
+        if _vcall(pf, 5, (ctypes.c_wchar_p, ctypes.c_ulong), str(lnk), 0) != 0:  # IPersistFile::Load
+            return False
+        buf = ctypes.create_unicode_buffer(1024)
+        _vcall(link, 3, (ctypes.c_wchar_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong), buf, 1024, None, 0x4)  # GetPath(SLGP_RAWPATH)
+        current = os.path.normcase(os.path.expandvars(buf.value))
+        if current not in old_targets:
+            return False
+        _vcall(link, 20, (ctypes.c_wchar_p,), str(new_target))  # SetPath
+        _vcall(link, 9, (ctypes.c_wchar_p,), str(new_target.parent))  # SetWorkingDirectory
+        _vcall(link, 17, (ctypes.c_wchar_p, ctypes.c_int), str(new_target), 0)  # SetIconLocation
+        return _vcall(pf, 6, (ctypes.c_wchar_p, ctypes.c_int), None, 1) == 0  # IPersistFile::Save
+    except OSError as exc:
+        logger.warning("shortcut retarget failed %s: %s", lnk, exc)
+        return False
+    finally:
+        _release(pf)
+        _release(link)
 
 
 def _retarget_shortcuts(shortcuts: list[Path], old_targets: list[Path], new_target: Path) -> list[str]:
-    """WScript.Shell 로 바로가기 대상이 old_targets 중 하나면 new_target 으로 바꾼다. 바꾼 바로가기 경로 목록을 돌려준다."""
+    """바로가기 대상이 old_targets 중 하나면 new_target 으로 바꾼다. 바꾼 바로가기 경로 목록을 돌려준다."""
     if not shortcuts or not old_targets:
         return []
-    script = "\n".join([
-        "$ErrorActionPreference = 'SilentlyContinue'",
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
-        "$sh = New-Object -ComObject WScript.Shell",
-        "$old = @(" + ",".join(_ps_quote(str(p)) for p in old_targets) + ")",
-        "$new = " + _ps_quote(str(new_target)),
-        "$dir = " + _ps_quote(str(new_target.parent)),
-        "foreach ($p in @(" + ",".join(_ps_quote(str(p)) for p in shortcuts) + ")) {",
-        "  try {",
-        "    $s = $sh.CreateShortcut($p)",
-        "    if ($old -contains $s.TargetPath) {",
-        "      $s.TargetPath = $new; $s.WorkingDirectory = $dir; $s.IconLocation = \"$new,0\"; $s.Save()",
-        "      Write-Output (\"UPDATED`t\" + $p)",
-        "    }",
-        "  } catch {}",
-        "}",
-    ])
-    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    olds = {os.path.normcase(str(p)) for p in old_targets}
+    ole32 = ctypes.oledll.ole32
+    initialized = False
     try:
-        result = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
-            capture_output=True,
-            timeout=30,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except Exception as exc:
-        logger.warning("legacy shortcut retarget failed: %s", exc)
-        return []
-    out = result.stdout.decode("utf-8", errors="replace") if result.stdout else ""
-    return [line.split("\t", 1)[1].strip() for line in out.splitlines() if line.startswith("UPDATED\t")]
+        ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED (이 스레드 전용)
+        initialized = True
+    except OSError:
+        pass  # 이미 초기화된 스레드
+    try:
+        return [str(p) for p in shortcuts if _retarget_one(p, olds, new_target)]
+    finally:
+        if initialized:
+            ole32.CoUninitialize()
 
 
 def retire_legacy_exe(current_exe: Path, shortcut_dirs: list[tuple[Path, bool]] | None = None) -> dict:

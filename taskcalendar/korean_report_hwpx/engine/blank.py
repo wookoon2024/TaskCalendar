@@ -31,9 +31,9 @@ def _margin(k=1):
             + f'</hh:margin><hh:lineSpacing type="PERCENT" value="160" unit="HWPUNIT"/>')
 
 
-def header_xml(base_font="함초롬바탕"):
+def header_xml(base_font="함초롬바탕", base_height=1000):
     fonts = "".join(f'<hh:fontface lang="{l}" fontCnt="1"><hh:font id="0" face="{base_font}" type="TTF" isEmbedded="0"/></hh:fontface>' for l in LANGS)
-    char0 = (f'<hh:charPr id="0" height="1000" textColor="#000000" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1">'
+    char0 = (f'<hh:charPr id="0" height="{int(base_height)}" textColor="#000000" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1">'
              f'<hh:fontRef {ALL7(0)}/><hh:ratio {ALL7(100)}/><hh:spacing {ALL7(0)}/><hh:relSz {ALL7(100)}/><hh:offset {ALL7(0)}/>'
              '<hh:underline type="NONE" shape="SOLID" color="#000000"/><hh:strikeout shape="NONE" color="#000000"/>'
              '<hh:outline type="NONE"/><hh:shadow type="NONE" color="#C0C0C0" offsetX="10" offsetY="10"/></hh:charPr>')

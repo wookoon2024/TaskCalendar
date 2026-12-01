@@ -109,40 +109,8 @@ from taskcalendar.rich_text_edit import RichTextEdit
 from taskcalendar.models import CalendarEntry, EntryType, RecurrenceType
 from taskcalendar.storage import EncryptedRepository
 from taskcalendar import work_files
-from taskcalendar.work_law_dialog import LawReferenceBanner, LawComparisonDialog
-from taskcalendar.work_law_tracker import (
-    LawReference,
-    extract_laws_from_text,
-    enrich_laws_online,
-    check_for_revisions,
-)
 
 logger = logging.getLogger(__name__)
-
-
-class LawEnrichWorker(QThread):
-    """백그라운드에서 국가법령정보센터 조문 상세 및 개정 정보를 비동기로 조회하는 워커 스레드"""
-
-    finished = Signal(int, list)  # (generation, enriched_refs)
-
-    def __init__(self, generation: int, refs: list[LawReference], parent=None):
-        super().__init__(parent)
-        self.generation = generation
-        self.refs = refs
-        self._is_aborted = False
-
-    def abort(self) -> None:
-        self._is_aborted = True
-
-    def run(self) -> None:
-        try:
-            if self._is_aborted or not self.refs:
-                return
-            enriched = enrich_laws_online(self.refs, timeout=3)
-            if not self._is_aborted:
-                self.finished.emit(self.generation, enriched)
-        except Exception as e:
-            logger.debug(f"LawEnrichWorker error: {e}")
 
 
 def get_file_extension_icon(filename: str) -> str:
@@ -468,12 +436,44 @@ class CompactCategoryTree(QTreeWidget):
         else:
             super().dragEnterEvent(event)
 
+    def _compute_drop_pos(self, pos, target_item):
+        """마우스 Y 좌표와 대상 아이템 영역을 비교해 AboveItem / OnItem / BelowItem 판별"""
+        if target_item is None:
+            return QAbstractItemView.DropIndicatorPosition.OnViewport
+        rect = self.visualItemRect(target_item)
+        if not rect.isValid() or rect.height() <= 0:
+            return QAbstractItemView.DropIndicatorPosition.OnItem
+        rel_y = pos.y() - rect.top()
+        h = rect.height()
+        target_is_sheet = isinstance(target_item.data(0, Qt.UserRole), WorkSheetData)
+        if target_is_sheet:
+            return (
+                QAbstractItemView.DropIndicatorPosition.AboveItem
+                if rel_y < h * 0.5
+                else QAbstractItemView.DropIndicatorPosition.BelowItem
+            )
+        # 대상이 폴더인 경우: 드래그 중인 항목이 문서이면 항상 폴더 안(OnItem)으로 드롭
+        selected = self.selectedItems()
+        dragging_sheet = any(isinstance(it.data(0, Qt.UserRole), WorkSheetData) for it in selected)
+        if dragging_sheet:
+            return QAbstractItemView.DropIndicatorPosition.OnItem
+        # 폴더를 폴더 위로 드래그할 때: 상단 28% = 위 삽입, 하단 28% = 아래 삽입, 중앙 44% = 하위 폴더로 이동
+        if rel_y < h * 0.28:
+            return QAbstractItemView.DropIndicatorPosition.AboveItem
+        if rel_y > h * 0.72:
+            return QAbstractItemView.DropIndicatorPosition.BelowItem
+        return QAbstractItemView.DropIndicatorPosition.OnItem
+
     def dragMoveEvent(self, event):
         if event.mimeData().hasUrls() or event.mimeData().hasFormat("application/x-taskcalendar-cat-internal"):
             event.acceptProposedAction()
             pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
-            self._drop_target_item = self.itemAt(pos)
-            self._drop_pos = self.dropIndicatorPosition()
+            target_item = self.itemAt(pos)
+            self._drop_target_item = target_item
+            if event.mimeData().hasFormat("application/x-taskcalendar-cat-internal"):
+                self._drop_pos = self._compute_drop_pos(pos, target_item)
+            else:
+                self._drop_pos = QAbstractItemView.DropIndicatorPosition.OnItem if target_item else QAbstractItemView.DropIndicatorPosition.OnViewport
             self.viewport().update()
         else:
             super().dragMoveEvent(event)
@@ -522,7 +522,7 @@ class CompactCategoryTree(QTreeWidget):
 
         self.blockSignals(True)
         try:
-            drop_pos = self.dropIndicatorPosition()
+            drop_pos = self._compute_drop_pos(pos, target_item)
 
             for it in moving_items:
                 is_sheet = isinstance(it.data(0, Qt.UserRole), WorkSheetData)
@@ -543,8 +543,11 @@ class CompactCategoryTree(QTreeWidget):
                                 idx = t_parent.indexOfChild(target_item)
                                 if drop_pos == QTreeWidget.DropIndicatorPosition.BelowItem:
                                     idx += 1
+                                old_idx = t_parent.indexOfChild(it) if it.parent() == t_parent else -1
+                                if old_idx != -1 and old_idx < idx:
+                                    idx -= 1
                                 self._detach_item(it)
-                                t_parent.insertChild(min(idx, t_parent.childCount()), it)
+                                t_parent.insertChild(max(0, min(idx, t_parent.childCount())), it)
                                 t_parent.setExpanded(True)
                             else:
                                 # 부모 없는 문서 방어 -> 첫 번째 폴더로 이동
@@ -596,14 +599,20 @@ class CompactCategoryTree(QTreeWidget):
                                     idx = p.indexOfChild(effective_target)
                                     if drop_pos == QTreeWidget.DropIndicatorPosition.BelowItem:
                                         idx += 1
+                                    old_idx = p.indexOfChild(it) if it.parent() == p else -1
+                                    if old_idx != -1 and old_idx < idx:
+                                        idx -= 1
                                     self._detach_item(it)
-                                    p.insertChild(min(idx, p.childCount()), it)
+                                    p.insertChild(max(0, min(idx, p.childCount())), it)
                                 else:
                                     idx = self.indexOfTopLevelItem(effective_target)
                                     if drop_pos == QTreeWidget.DropIndicatorPosition.BelowItem:
                                         idx += 1
+                                    old_idx = self.indexOfTopLevelItem(it) if it.parent() is None else -1
+                                    if old_idx != -1 and old_idx < idx:
+                                        idx -= 1
                                     self._detach_item(it)
-                                    self.insertTopLevelItem(min(idx, self.topLevelItemCount()), it)
+                                    self.insertTopLevelItem(max(0, min(idx, self.topLevelItemCount())), it)
                     else:
                         # 빈 공간에 드롭 -> 최상위 폴더 맨 뒤로 이동
                         self._detach_item(it)
@@ -1405,7 +1414,7 @@ class WorkDrmWarningDialog(QDialog):
 
 
 class WorkDocumentImportDialog(QDialog):
-    """외부 문서 파일 드래그앤드롭 또는 탐색기 우클릭 등록 시 표시되는 확인 및 분류 선택 모달 (AI 자동분류기 포함)"""
+    """외부 문서 파일 드래그앤드롭 등록 시 표시되는 확인 및 분류 선택 모달 (AI 자동분류기 포함)"""
 
     def __init__(
         self,
@@ -1492,29 +1501,6 @@ class WorkDocumentImportDialog(QDialog):
         cat_top_row.addWidget(cat_lbl)
         cat_top_row.addStretch(1)
 
-        self.btn_ai_classify = QPushButton("AI 자동분류 추천")
-        self.btn_ai_classify.setFixedHeight(26)
-        self.btn_ai_classify.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_ai_classify.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {accent};
-                color: #FFFFFF;
-                border: none;
-                border-radius: 4px;
-                padding: 2px 12px;
-                font-size: 11.5px;
-                font-weight: bold;
-            }}
-            QPushButton:hover {{
-                opacity: 0.9;
-            }}
-            QPushButton:disabled {{
-                background-color: #CBD5E1;
-                color: #94A3B8;
-            }}
-        """)
-        self.btn_ai_classify.clicked.connect(self._on_ai_auto_classify_clicked)
-        cat_top_row.addWidget(self.btn_ai_classify)
         f_layout.addLayout(cat_top_row)
 
         self.cat_combo = QComboBox()
@@ -1609,19 +1595,6 @@ class WorkDocumentImportDialog(QDialog):
         btn_layout.addWidget(btn_ok)
 
         layout.addLayout(btn_layout)
-        self._refresh_ai_status_ui()
-
-    def _refresh_ai_status_ui(self) -> None:
-        from taskcalendar.work_smart_tools import get_ai_connection_status
-        st = get_ai_connection_status()
-        connected = st.get("connected", False)
-
-        if not connected:
-            self.btn_ai_classify.setEnabled(False)
-            self.btn_ai_classify.setToolTip("AI가 연결되어 있을 때만 사용 가능합니다. 환경설정에서 AI를 연결해 주세요.")
-        else:
-            self.btn_ai_classify.setEnabled(True)
-            self.btn_ai_classify.setToolTip("업무명과 파일 내용을 분석하여 어떤 분류에 들어가면 좋을지 AI가 추천합니다.")
 
     def _extract_quick_snippet(self) -> str:
         """파일에서 분류 판단용 앞부분 텍스트 스니펫을 빠르게 추출 (최대 500자)"""
@@ -1644,96 +1617,6 @@ class WorkDocumentImportDialog(QDialog):
         except Exception:
             pass
         return ""
-
-    def _on_ai_auto_classify_clicked(self) -> None:
-        from taskcalendar.ai_assistant import AIConfigManager, AIChatWorker
-        from taskcalendar.work_smart_tools import (
-            get_ai_connection_status,
-            build_auto_classify_messages,
-            parse_auto_classify_response,
-            classify_folder_files_heuristic,
-        )
-
-        st = get_ai_connection_status()
-        if not st.get("connected"):
-            QMessageBox.information(
-                self,
-                "AI 연결 필요",
-                "AI 자동분류기는 AI가 연결되어 있을 때만 사용할 수 있습니다.\n환경설정에서 AI를 먼저 연결해 주세요.",
-            )
-            return
-
-        if self._ai_worker and self._ai_worker.isRunning():
-            return
-
-        def _apply_category(rec_cat: str, reason: str, prefix: str = "• AI 추천 분류") -> None:
-            rec_cat = (rec_cat or "").strip()
-            reason = (reason or "").strip()
-            if rec_cat:
-                idx = self.cat_combo.findText(rec_cat)
-                if idx < 0:
-                    self.cat_combo.addItem(rec_cat)
-                    idx = self.cat_combo.findText(rec_cat)
-                if idx >= 0:
-                    self.cat_combo.setCurrentIndex(idx)
-                self.lbl_ai_result.setText(f"{prefix}: [{rec_cat}] — {reason}")
-            else:
-                self.lbl_ai_result.setText(f"• 추천 결과: {reason}")
-
-        def _fallback_local(err_msg: str = "") -> None:
-            try:
-                res_map = classify_folder_files_heuristic(
-                    self.path.parent, [self.path], self.categories
-                )
-                info = res_map.get(str(self.path)) or {}
-                rec_cat = info.get("category", "일반 업무")
-                reason = info.get("reason", "문서 제목 및 키워드 분석")
-                _apply_category(rec_cat, reason, prefix="• 자동 추천 분류")
-            except Exception:
-                self.lbl_ai_result.setText(f"• 자동분류 실패: {err_msg}")
-
-        try:
-            cfg = {**AIConfigManager.load(force_reload=True), "stream": False, "timeout_sec": 20}
-            title_str = self.title_input.text().strip() or self.path.stem
-            snippet = self._extract_quick_snippet()
-            messages = build_auto_classify_messages(
-                file_name=self.path.name,
-                title=title_str,
-                content_snippet=snippet,
-                categories=self.categories,
-            )
-
-            self._ai_worker = AIChatWorker(messages, cfg, self)
-
-            def _on_finished(full_text: str):
-                self.btn_ai_classify.setEnabled(True)
-                self.btn_ai_classify.setText("AI 자동분류 추천")
-                parsed = parse_auto_classify_response(full_text, self.categories)
-                if isinstance(parsed, tuple):
-                    rec_cat, reason = parsed
-                else:
-                    rec_cat = (parsed.get("category") or "").strip()
-                    reason = (parsed.get("reason") or "").strip()
-                _apply_category(rec_cat, reason)
-
-            def _on_error(err_msg: str):
-                self.btn_ai_classify.setEnabled(True)
-                self.btn_ai_classify.setText("AI 자동분류 추천")
-                _fallback_local(err_msg)
-
-            self._ai_worker.finished_ok.connect(_on_finished)
-            self._ai_worker.error_occurred.connect(_on_error)
-
-            self.btn_ai_classify.setEnabled(False)
-            self.btn_ai_classify.setText("분류 분석 중...")
-            self.lbl_ai_result.setVisible(True)
-            self.lbl_ai_result.setText("• 업무명 및 내용을 바탕으로 적합한 업무 분류를 분석하고 있습니다...")
-            self._ai_worker.start()
-        except Exception as e:
-            self.btn_ai_classify.setEnabled(True)
-            self.btn_ai_classify.setText("AI 자동분류 추천")
-            self.lbl_ai_result.setVisible(True)
-            _fallback_local(str(e))
 
     def get_result(self) -> dict:
         return {
@@ -1875,183 +1758,6 @@ class WorkAttachmentChooserDialog(QDialog):
 
     def get_selected_sheet(self) -> WorkSheetData | None:
         return self.sheet_combo.currentData()
-
-
-class WorkContextMenuGuideDialog(QDialog):
-    """
-    업무 관리 처음 진입 시 윈도우 탐색기 우클릭 메뉴 연동 여부를 안내하고 선택받는 모달
-    """
-
-    def __init__(self, parent=None, palette: dict | None = None):
-        super().__init__(parent)
-        self.palette = palette or {}
-        self.setWindowTitle("Windows 파일 탐색기 연동 안내")
-        self.setFixedSize(490, 310)
-        self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
-        self._init_ui()
-
-    def _init_ui(self) -> None:
-        bg = self.palette.get("bg", "#F8FAFC")
-        panel = self.palette.get("panel", "#FFFFFF")
-        panel_alt = self.palette.get("panel_alt", "#F1F5F9")
-        line = self.palette.get("line", "#CBD5E1")
-        text = self.palette.get("text", "#0F172A")
-        muted = self.palette.get("text_muted", "#64748B")
-        accent = self.palette.get("accent", "#0284C7")
-
-        self.setStyleSheet(f"""
-            QDialog {{
-                background-color: {bg};
-                color: {text};
-            }}
-            QLabel {{
-                color: {text};
-            }}
-            QCheckBox {{
-                color: {text};
-                font-size: 11px;
-            }}
-        """)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 20, 22, 18)
-        layout.setSpacing(14)
-
-        title_lbl = QLabel("💡 Windows 파일 탐색기 우클릭 연동")
-        title_lbl.setStyleSheet(f"font-size: 16px; font-weight: bold; color: {accent};")
-        layout.addWidget(title_lbl)
-
-        desc_lbl = QLabel(
-            "윈도우 파일 탐색기에서 문서 파일(*.hwp, *.hwpx, *.pdf 등)이나 폴더를 마우스 우클릭하여 "
-            "TaskCalendar 업무 및 첨부파일로 바로 등록할 수 있는 기능을 추가하시겠습니까?"
-        )
-        desc_lbl.setWordWrap(True)
-        desc_lbl.setStyleSheet(f"font-size: 12px; line-height: 1.5; color: {text};")
-        layout.addWidget(desc_lbl)
-
-        card = QFrame()
-        card.setStyleSheet(f"background-color: {panel_alt}; border: 1px solid {line}; border-radius: 6px; padding: 8px 12px;")
-        card_l = QVBoxLayout(card)
-        card_l.setSpacing(6)
-        card_l.setContentsMargins(4, 4, 4, 4)
-
-        m1 = QLabel("• <b>바로업무 업무로 등록</b> : 문서 즉시 등록 또는 폴더 일괄 등록")
-        m1.setStyleSheet("font-size: 11px;")
-        card_l.addWidget(m1)
-
-        m2 = QLabel("• <b>바로업무 첨부파일로 등록</b> : 원하는 업무에 첨부파일로 안전 보관")
-        m2.setStyleSheet("font-size: 11px;")
-        card_l.addWidget(m2)
-        layout.addWidget(card)
-
-        note_lbl = QLabel("※ 상단 [설정] 버튼 또는 [환경설정 > 업무]에서 언제든지 켜거나 끌 수 있습니다.")
-        note_lbl.setStyleSheet(f"font-size: 11px; color: {muted};")
-        layout.addWidget(note_lbl)
-
-        layout.addStretch(1)
-
-        bottom_h = QHBoxLayout()
-        self.cb_dont_ask = QCheckBox("다시 묻지 않기")
-        self.cb_dont_ask.setChecked(True)
-        bottom_h.addWidget(self.cb_dont_ask)
-        bottom_h.addStretch(1)
-
-        btn_later = QPushButton("나중에 하기")
-        btn_later.setFixedSize(86, 32)
-        btn_later.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {panel};
-                border: 1px solid {line};
-                border-radius: 4px;
-                color: {text};
-                font-size: 12px;
-            }}
-            QPushButton:hover {{
-                background-color: {panel_alt};
-            }}
-        """)
-        btn_later.clicked.connect(self.reject)
-        bottom_h.addWidget(btn_later)
-
-        btn_add = QPushButton("지금 추가하기")
-        btn_add.setFixedSize(100, 32)
-        btn_add.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {accent};
-                border: none;
-                border-radius: 4px;
-                color: #FFFFFF;
-                font-size: 12px;
-                font-weight: bold;
-            }}
-            QPushButton:hover {{
-                background-color: #0274AD;
-            }}
-        """)
-        btn_add.clicked.connect(self.accept)
-        bottom_h.addWidget(btn_add)
-
-        layout.addLayout(bottom_h)
-
-    def is_dont_ask_checked(self) -> bool:
-        return self.cb_dont_ask.isChecked()
-
-
-# ---------------------------------------------------------------------------
-def is_inside_attachment_folder(p: Path | str) -> bool:
-    """경로의 상위 폴더 중 하나가 첨부 전용 폴더(attachments)인지 확인"""
-    path_obj = Path(p)
-    for parent in path_obj.parents:
-        if parent.name.lower() == "attachments":
-            return True
-    return False
-
-
-def find_associated_attachment_dir(file_p: Path | str, root_dir: Path | str | None = None) -> Path | None:
-    """업무 문서에 대응하는 첨부 폴더(attachments/<문서명>)를 찾는다."""
-    p = Path(file_p)
-    candidates: list[Path] = []
-    if root_dir is not None:
-        rd = Path(root_dir)
-        try:
-            rel = p.parent.relative_to(rd)
-        except Exception:
-            rel = Path()
-        if str(rel) not in ("", "."):
-            candidates.append(rd / "attachments" / rel / p.stem)
-        candidates.append(rd / "attachments" / p.stem)
-    candidates.append(p.parent / "attachments" / p.stem)
-    for cand in candidates:
-        if cand.is_dir():
-            return cand
-    return None
-
-
-def is_work_tree_snapshot(folder: Path | str) -> bool:
-    """앱의 work 트리(번호 그룹 폴더 1·2·3 + attachments/templates + work.json)인지 판별."""
-    root = Path(folder)
-    if not root.is_dir():
-        return False
-    try:
-        group_dirs = [p for p in root.iterdir() if p.is_dir() and p.name.isdigit()]
-    except Exception:
-        return False
-    if not group_dirs:
-        return False
-    return (root / "work.json").is_file() or (root / "attachments").is_dir()
-
-
-# ---------------------------------------------------------------------------
-# 불러오기 마법사 – 2단계: 폴더 또는 파일 불러오기
-# ---------------------------------------------------------------------------
-# 실제로 내용이 표시되는 확장자 목록 (extract_document_content 지원)
-_IMPORT_VIEWABLE_EXTS = {
-    ".hwp", ".hwpx",                      # 한글 – 원본 바이너리 그대로 표시
-    ".txt", ".md", ".csv", ".json",       # 텍스트 계열 – 플레인 텍스트 표시
-    ".xlsx", ".xls",                      # 엑셀 – 텍스트 추출
-}
-# 텍스트만 추출(미리보기 한계) 형식 – 등록은 되지만 경고 표시
-_IMPORT_TEXT_ONLY_EXTS = {".pdf", ".docx", ".doc"}
 
 
 class WorkImportWizardDialog(QDialog):
@@ -3144,33 +2850,6 @@ class FolderWorkImportDialog(QDialog):
         self.btn_reset_folder_cats.clicked.connect(self._populate_preview_table_default)
         ai_top.addWidget(self.btn_reset_folder_cats)
 
-        self.btn_run_ai = QPushButton("AI 업무분류 자동 정리")
-        self.btn_run_ai.setFixedHeight(btn_h)
-        self.btn_run_ai.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_run_ai.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {accent};
-                color: #FFFFFF;
-                border: 1px solid {accent};
-                border-radius: 6px;
-                padding: 0px 14px;
-                font-family: {ff_css};
-                font-size: {fs_11}px;
-                font-weight: 600;
-            }}
-            QPushButton:hover {{
-                background-color: {accent};
-                border: 1px solid {panel_alt};
-                opacity: 0.95;
-            }}
-            QPushButton:disabled {{
-                background-color: {line};
-                color: {muted};
-                border: 1px solid {line};
-            }}
-        """)
-        self.btn_run_ai.clicked.connect(self._on_run_ai_classify)
-        ai_top.addWidget(self.btn_run_ai)
         ai_lay.addLayout(ai_top)
 
         self.preview_table = QTableWidget(0, 6)
@@ -3501,176 +3180,6 @@ class FolderWorkImportDialog(QDialog):
         finally:
             self.preview_table.blockSignals(False)
         self._refresh_row_conflict(row)
-
-    def _on_run_ai_classify(self) -> None:
-        files = self._get_filtered_files()
-        if not files:
-            self.lbl_ai_status.setText("• 분석할 대상 파일이 없습니다")
-            return
-
-        from taskcalendar.ai_assistant import AIChatWorker, AIConfigManager
-        from taskcalendar.work_smart_tools import (
-            build_folder_ai_classify_messages,
-            classify_folder_files_heuristic,
-            get_ai_connection_status,
-            parse_folder_ai_classify_response,
-        )
-
-        st = get_ai_connection_status()
-        if not st.get("connected"):
-            details = classify_folder_files_heuristic(
-                self.folder_path, files, self.existing_categories
-            )
-            self._apply_classification_result(details, is_ai=False)
-            return
-
-        if self._ai_worker and self._ai_worker.isRunning():
-            return
-
-        try:
-            cfg = {**AIConfigManager.load(force_reload=True), "stream": False, "timeout_sec": 25}
-            messages = build_folder_ai_classify_messages(
-                self.folder_path, files, self.existing_categories
-            )
-            self._ai_worker = AIChatWorker(messages, cfg, self)
-
-            panel = self.palette.get("panel", "#FFFFFF")
-            panel_alt = self.palette.get("panel_alt", "#F1F5F9")
-            line = self.palette.get("line", "#CBD5E1")
-            text = self.palette.get("text", "#0F172A")
-            accent = self.palette.get("accent", "#2563EB")
-            ff_css = font_family_css()
-            fs_12 = scale_px(12)
-            fs_11 = scale_px(11)
-
-            progress = QProgressDialog(self)
-            progress.setWindowTitle("AI 업무분류 분석")
-            progress.setLabelText(
-                f"AI가 {len(files)}개 파일과 폴더 구조를 분석하고 있습니다...\n잠시만 기다려주세요."
-            )
-            progress.setCancelButtonText("취소")
-            progress.setRange(0, 100)
-            progress.setValue(10)
-            progress.setWindowModality(Qt.WindowModality.WindowModal)
-            progress.setMinimumDuration(0)
-            progress.resize(scale_px(420), scale_px(130))
-            progress.setStyleSheet(f"""
-                QProgressDialog {{
-                    background-color: {panel};
-                    border: 1px solid {line};
-                    border-radius: 8px;
-                }}
-                QLabel {{
-                    color: {text};
-                    font-family: {ff_css};
-                    font-size: {fs_12}px;
-                    background: transparent;
-                }}
-                QProgressBar {{
-                    border: 1px solid {line};
-                    border-radius: 4px;
-                    text-align: center;
-                    background-color: {panel_alt};
-                    color: {text};
-                    font-family: {ff_css};
-                    font-size: {fs_11}px;
-                    height: 20px;
-                }}
-                QProgressBar::chunk {{
-                    background-color: {accent};
-                    border-radius: 3px;
-                }}
-                QPushButton {{
-                    background-color: {panel};
-                    border: 1px solid {line};
-                    border-radius: 4px;
-                    color: {text};
-                    padding: 4px 12px;
-                    font-family: {ff_css};
-                    font-size: {fs_11}px;
-                }}
-                QPushButton:hover {{
-                    background-color: {panel_alt};
-                }}
-            """)
-
-            anim_timer = QTimer(self)
-
-            def _tick():
-                if progress.wasCanceled():
-                    anim_timer.stop()
-                    return
-                cur = progress.value()
-                if cur < 35:
-                    progress.setLabelText(f"AI가 {len(files)}개 파일과 폴더 구조를 분석하고 있습니다...")
-                    progress.setValue(cur + 4)
-                elif cur < 70:
-                    progress.setLabelText("문서 내용 및 공공 업무 표준 분류 매핑 중...")
-                    progress.setValue(cur + 3)
-                elif cur < 92:
-                    progress.setLabelText("최적 업무분류 및 사유를 생성하고 있습니다...")
-                    progress.setValue(cur + 2)
-
-            anim_timer.timeout.connect(_tick)
-            anim_timer.start(250)
-
-            def _clean_up():
-                try:
-                    anim_timer.stop()
-                except Exception:
-                    pass
-                try:
-                    progress.setValue(100)
-                    progress.close()
-                except Exception:
-                    pass
-                self.btn_run_ai.setEnabled(True)
-
-            def _on_ok(raw_resp: str) -> None:
-                _clean_up()
-                details = parse_folder_ai_classify_response(
-                    raw_resp, files, self.folder_path, self.existing_categories
-                )
-                self._apply_classification_result(details, is_ai=True)
-
-            def _on_err(err_msg: str) -> None:
-                _clean_up()
-                logger.warning("Folder AI classify failed (%s), using smart classifier.", err_msg)
-                details = classify_folder_files_heuristic(
-                    self.folder_path, files, self.existing_categories
-                )
-                self._apply_classification_result(details, is_ai=False)
-
-            def _on_cancel():
-                try:
-                    anim_timer.stop()
-                except Exception:
-                    pass
-                self.btn_run_ai.setEnabled(True)
-                if self._ai_worker:
-                    try:
-                        self._ai_worker.finished_ok.disconnect()
-                        self._ai_worker.error_occurred.disconnect()
-                    except Exception:
-                        pass
-                    self._ai_worker = None
-                self.lbl_ai_status.setText("• AI 분석이 취소되었습니다")
-
-            progress.canceled.connect(_on_cancel)
-            self._ai_worker.finished_ok.connect(_on_ok)
-            self._ai_worker.error_occurred.connect(_on_err)
-
-            self.btn_run_ai.setEnabled(False)
-            self.lbl_ai_status.setText(f"• AI가 {len(files)}개 파일과 폴더 구조를 분석하여 업무분류를 정리하고 있습니다...")
-            progress.show()
-            QApplication.processEvents()
-            self._ai_worker.start()
-        except Exception as e:
-            self.btn_run_ai.setEnabled(True)
-            details = classify_folder_files_heuristic(
-                self.folder_path, files, self.existing_categories
-            )
-            self._apply_classification_result(details, is_ai=False)
 
     def _apply_classification_result(self, details: dict[str, dict[str, str]], is_ai: bool) -> None:
         self._use_ai_map = True
@@ -5438,6 +4947,7 @@ class WorkSheetTabBar(QTabBar):
 REL_LEAD_ROLE = Qt.ItemDataRole.UserRole + 20   # 왼쪽 날짜/번호 (흐린 글자, 고정 폭)
 REL_TAIL_ROLE = Qt.ItemDataRole.UserRole + 21   # 오른쪽 흐린 글자 (시간·기안자)
 REL_BADGE_ROLE = Qt.ItemDataRole.UserRole + 22  # 오른쪽 색 알약 (글자, 단계) — 문서 회신 D-day
+REL_DONE_ROLE = Qt.ItemDataRole.UserRole + 23   # 완료 처리 여부 (취소선 · 흐린 글자색)
 
 _REL_BADGE_COLORS = {
     "over": ("#B42318", "#FDE8E6"),
@@ -5540,8 +5050,9 @@ class RelatedRowDelegate(QStyledItemDelegate):
                              fm_t.elidedText(tail, Qt.TextElideMode.ElideRight, tw))
             right -= tw + 8
 
+        is_done = bool(index.data(REL_DONE_ROLE))
         painter.setFont(base_font)
-        painter.setPen(text_c)
+        painter.setPen(muted_c if is_done else text_c)
         fm = QFontMetrics(base_font)
         avail = max(10, right - x)
         painter.drawText(QRect(x, rect.top(), avail, rect.height()),
@@ -5610,13 +5121,6 @@ class WorkManagerDialog(QDialog):
         self._expanded_folder_paths: set[str] = set()
 
         # 법령 근거 인식 및 개정 추적 관련
-        self._current_law_refs: list[LawReference] = []
-        self._law_scan_generation: int = 0
-        self._law_enrich_worker: LawEnrichWorker | None = None
-        self._law_scan_timer = QTimer(self)
-        self._law_scan_timer.setSingleShot(True)
-        self._law_scan_timer.setInterval(1800)
-        self._law_scan_timer.timeout.connect(self._on_law_scan_timer_timeout)
 
         self._load_data_from_db()
         # 업무 관련 필수 디렉토리 및 카테고리 폴더 즉시 생성
@@ -6331,9 +5835,6 @@ class WorkManagerDialog(QDialog):
         page_editor_layout = QVBoxLayout(self.page_editor)
         page_editor_layout.setContentsMargins(0, 0, 0, 0)
         page_editor_layout.setSpacing(0)
-        self.law_banner = LawReferenceBanner(self.page_editor)
-        self.law_banner.compare_requested.connect(self._on_law_compare_requested)
-        page_editor_layout.addWidget(self.law_banner)
         self.editor = RhwpEditorWidget(self, palette=self.palette)
         self.editor.contentChanged.connect(self._on_editor_text_changed)
         self.editor.personalInfoCheckRequested.connect(self._run_personal_info_check)
@@ -7169,6 +6670,7 @@ class WorkManagerDialog(QDialog):
             self.sheet_tab_bar.setTabToolTip(idx, sheet.title)
             self.sheet_tab_bar.blockSignals(False)
 
+        self._sync_bottom_bar_visibility()
         tab_idx = self._open_sheets.index(sheet)
         if self._active_sheet_index == tab_idx:
             # 이미 현재 열려있는 탭이면 다시 로드하지 않음 (깜빡임 및 편집 내용 덮어쓰기 완전 방지)
@@ -7260,9 +6762,6 @@ class WorkManagerDialog(QDialog):
                     self._reload_sheet_from_db(sheet)
 
         # 실행 중인 법령 온라인 조회 백그라운드 워커 종료
-        if hasattr(self, "_law_enrich_worker") and self._law_enrich_worker and self._law_enrich_worker.isRunning():
-            self._law_enrich_worker.abort()
-            self._law_enrich_worker.wait(200)
 
         self._save_window_state()
         event.accept()
@@ -7894,8 +7393,6 @@ class WorkManagerDialog(QDialog):
                 grp = self._group_no(target.category, target.category_id)
                 catp = self._cat_path(target.category, target.category_id)
                 work_files.delete_sheet_file(grp, catp, target.title)
-                for g in ("1", "2", "3", "4", "5"):
-                    work_files.delete_sheet_file(g, catp, target.title)
             except Exception as e:
                 logger.warning(f"Failed to delete sheet file from disk: {e}")
             if self.repository and target.db_id:
@@ -7937,9 +7434,6 @@ class WorkManagerDialog(QDialog):
             self.search_input.clearFocus()
         if self._active_sheet_index >= 0:
             QTimer.singleShot(250, self._focus_editor)
-        if not getattr(self, "_first_show_prompt_done", False):
-            self._first_show_prompt_done = True
-            QTimer.singleShot(350, self._check_first_time_context_menu_prompt)
         if not getattr(self, "_work_migration_checked", False):
             self._work_migration_checked = True
             QTimer.singleShot(500, self._work_startup_sync)
@@ -8039,8 +7533,6 @@ class WorkManagerDialog(QDialog):
                     self._update_tab_title(curr)
 
         QTimer.singleShot(600, _finish_loading)
-        # 법령 근거 스캔 및 개정 여부 비동기 확인
-        QTimer.singleShot(700, self._scan_active_sheet_laws)
 
     def _sync_tree_selection(self, index: int) -> None:
         """좌측 카테고리 트리의 선택 항목을 현재 열린 시트와 동기화 (다단계 폴더 재귀 탐색)"""
@@ -8091,8 +7583,8 @@ class WorkManagerDialog(QDialog):
             return
 
         cand_title = self.work_title_input.text().strip() or "새 업무"
-        cand_cat = self.meta_cat_combo.currentText()
         current_sheet = self._open_sheets[self._active_sheet_index]
+        cand_cat = self.meta_cat_combo.currentText().strip() or current_sheet.category or "일반 업무"
         cand_cat_id = None
         for c in self._category_rows:
             if c.get("name") == cand_cat and c.get("tab_id", 1) == self._active_category_tab_id:
@@ -8128,7 +7620,7 @@ class WorkManagerDialog(QDialog):
                             work_files.move_sheet_files(grp_old, catp_old, grp_new, catp_new, old_title)
                             if old_title != cand_title:
                                 work_files.rename_sheet_file(grp_new, catp_new, old_title, cand_title)
-                        else:
+                        elif old_title != cand_title:
                             work_files.rename_sheet_file(grp_new, catp_new, old_title, cand_title)
                     except Exception:
                         pass
@@ -8209,11 +7701,6 @@ class WorkManagerDialog(QDialog):
         action_pii = menu.addAction("개인정보 점검")
         action_pii.setToolTip("업무 문서 내 개인정보(주민번호, 연락처, 이메일 등)를 검출하여 조치합니다.")
         action_pii.triggered.connect(self._run_personal_info_check)
-
-        # 3. 🌐 다국어 변환
-        action_trans = menu.addAction("다국어 변환")
-        action_trans.setToolTip("연결된 AI 기능을 사용하여 현재 문서를 다국어로 변환합니다.")
-        action_trans.triggered.connect(lambda: self.editor.open_ai_translate())
 
         menu.addSeparator()
 
@@ -8530,6 +8017,7 @@ class WorkManagerDialog(QDialog):
     def _on_add_new_sheet(self) -> None:
         """선택된 폴더(또는 선택된 문서의 부모 폴더)에서 모달창으로 제목을 입력받아 새 업무 생성 및 탭 오픈"""
         self._save_current_sheet_data()
+        active_tab_id = int(getattr(self, "_active_category_tab_id", 1) or 1)
         target_cat_name = None
         target_cat_id = None
 
@@ -8545,14 +8033,23 @@ class WorkManagerDialog(QDialog):
                 target_cat_id = sel_item.data(0, Qt.UserRole + 1)
         elif 0 <= self._active_sheet_index < len(self._open_sheets):
             curr = self._open_sheets[self._active_sheet_index]
-            target_cat_name = curr.category
-            target_cat_id = curr.category_id
+            # 열린 문서가 현재 활성 하단 탭에 속한 경우에만 그 분류를 기본 대상으로 사용
+            curr_tab = int(self._group_no(curr.category, curr.category_id) or 1)
+            if curr_tab == active_tab_id:
+                target_cat_name = curr.category
+                target_cat_id = curr.category_id
 
         if not target_cat_name:
-            if self._categories:
-                target_cat_name = self._categories[0]
+            active_tab_cats = [
+                c for c in self._category_rows
+                if int(c.get("tab_id", 1) or 1) == active_tab_id
+            ]
+            if active_tab_cats:
+                target_cat_name = active_tab_cats[0]["name"]
+                target_cat_id = active_tab_cats[0]["id"]
             else:
-                target_cat_name = "1. 일반 업무"
+                target_cat_name = "일반 업무"
+                target_cat_id = None
 
         default_title = f"신규 단위업무 {len(self._all_sheets) + 1}"
         title, ok = get_input_text(
@@ -8562,11 +8059,38 @@ class WorkManagerDialog(QDialog):
             QLineEdit.Normal,
             default_title,
         )
+        if not ok or not title.strip():
+            return
         new_title = title.strip()
+
+        # 현재 활성 탭에 대상 분류가 아직 DB/디스크에 없으면 활성 탭 소속으로 먼저 생성
+        if target_cat_id is None and self.repository:
+            matched_cat = next(
+                (
+                    c for c in self._category_rows
+                    if int(c.get("tab_id", 1) or 1) == active_tab_id and c.get("name") == target_cat_name
+                ),
+                None,
+            )
+            if matched_cat:
+                target_cat_id = matched_cat["id"]
+            else:
+                target_cat_id = self.repository.add_work_category(
+                    name=target_cat_name,
+                    sort_order=1,
+                    tab_id=active_tab_id,
+                )
+                self._load_categories_from_db()
+        try:
+            work_files.category_dir(str(active_tab_id), target_cat_name).mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+
         # 중복 방지: 동일 폴더(분류) 내에 동일한 업무명이 이미 존재하는지 검사
         existing_sheet = next(
             (s for s in self._all_sheets if s.title.strip() == new_title and (
-                (target_cat_id is not None and s.category_id == target_cat_id) or s.category == target_cat_name
+                (target_cat_id is not None and s.category_id == target_cat_id)
+                or (target_cat_id is None and s.category == target_cat_name and int(self._group_no(s.category, s.category_id) or 1) == active_tab_id)
             )),
             None
         )
@@ -8831,20 +8355,12 @@ class WorkManagerDialog(QDialog):
             except Exception as e:
                 logger.warning("Failed to delete tab DB data: %s", e)
 
-        # 2. 물리 폴더 삭제 (다른 그룹 폴더에 남은 동일 분류 경로도 함께 정리)
-        group_names = self._numeric_group_dirs()
-        for c in top_cats:
-            try:
-                catp = self._cat_path(c["name"], c["id"])
-                for g in group_names:
-                    work_files.delete_category_dir(g, catp)
-            except Exception as e:
-                logger.warning("Failed to delete category dir for tab %s: %s", tab_name, e)
+        # 2. 해당 탭의 물리 폴더만 삭제 (다른 탭의 동명 분류 폴더는 절대 건드리지 않음)
         try:
             shutil.rmtree(work_files.work_root() / str(tab_id), ignore_errors=True)
             shutil.rmtree(work_files.work_attachments_root() / str(tab_id), ignore_errors=True)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("Failed to delete tab dir for tab %s: %s", tab_name, e)
 
         # 3. 탭 목록 갱신
         self._category_tabs = [t for t in self._category_tabs if t["id"] != tab_id]
@@ -8866,36 +8382,100 @@ class WorkManagerDialog(QDialog):
             return []
 
     def _move_category_to_tab(self, cat_id: int, cat_name: str, target_tab_id: int) -> None:
-        """카테고리를 다른 분류 탭으로 이동"""
-        if self.repository and cat_id:
-            self.repository.update_work_category_tab(cat_id, target_tab_id)
+        """카테고리(폴더 및 하위 문서·첨부)를 다른 분류 탭으로 실제 디스크 + DB 이동"""
+        old_grp = self._group_no(cat_name, cat_id)
+        old_path = self._cat_path(cat_name, cat_id)
+        new_grp = str(target_tab_id)
+        if old_grp == new_grp:
+            return
+
+        prev_suppress = getattr(self, "_suppress_fs_watcher", False)
+        self._suppress_fs_watcher = True
+        try:
+            old_dir = work_files.category_dir(old_grp, old_path)
+            new_dir = work_files.category_dir(new_grp, cat_name)
+            if old_dir.is_dir():
+                m1 = work_files.move_dir(old_dir, new_dir)
+                old_att = work_files.attach_base(old_grp, old_path)
+                new_att = work_files.attach_base(new_grp, cat_name)
+                m2 = work_files.move_dir(old_att, new_att)
+                if self.repository:
+                    for m in (m1, m2):
+                        if m:
+                            self.repository.update_attachment_paths_under(str(m[0]), str(m[1]))
+                # 이동된 폴더 아래 시트들의 file_path 동기화
+                if m1:
+                    old_prefix = str(m1[0])
+                    new_prefix = str(m1[1])
+                    for s in self._all_sheets:
+                        fp = getattr(s, "file_path", None)
+                        if fp and str(fp).startswith(old_prefix):
+                            s.file_path = new_prefix + str(fp)[len(old_prefix):]
+
+            if self.repository and cat_id:
+                self.repository.update_work_category_tab(cat_id, target_tab_id)
+                # 새 탭의 최상위 폴더로 배치되도록 parent_id 해제
+                try:
+                    self.repository.update_work_category_parent(cat_id, None, 999)
+                except Exception:
+                    pass
+        finally:
+            self._suppress_fs_watcher = prev_suppress
+
         self._load_categories_from_db()
         self._refresh_category_combos()
         self._refresh_category_tree()
+        tab_label = next((t["name"] for t in getattr(self, "_category_tabs", []) if t["id"] == target_tab_id), str(target_tab_id))
+        self.show_floating_toast(f"'{cat_name}' 분류를 '{tab_label}' 탭으로 이동했습니다.")
 
     def _move_sheet_to_tab(self, sheet: WorkSheetData, target_tab_id: int) -> None:
-        """업무 문서를 다른 분류 탭으로 이동"""
-        if not self.repository or not sheet.db_id:
+        """업무 문서를 다른 분류 탭으로 실제 디스크 + DB 이동"""
+        if not sheet:
             return
 
-        target_cats = [c for c in self._category_rows if c.get("tab_id", 1) == target_tab_id]
+        old_grp = self._group_no(sheet.category, sheet.category_id)
+        old_cat_path = self._cat_path(sheet.category, sheet.category_id)
+        new_grp = str(target_tab_id)
+        if old_grp == new_grp:
+            return
+
+        target_cats = [c for c in self._category_rows if int(c.get("tab_id", 1) or 1) == int(target_tab_id)]
         target_cat = next((c for c in target_cats if c["name"] == sheet.category), None)
 
         if not target_cat:
             cat_name_to_use = sheet.category if sheet.category else "일반 업무"
-            target_cat_id = self.repository.add_work_category(
-                name=cat_name_to_use,
-                sort_order=len(target_cats) + 1,
-                tab_id=target_tab_id,
+            target_cat_id = (
+                self.repository.add_work_category(
+                    name=cat_name_to_use,
+                    sort_order=len(target_cats) + 1,
+                    tab_id=target_tab_id,
+                )
+                if self.repository
+                else None
             )
             target_cat_name = cat_name_to_use
         else:
             target_cat_id = target_cat["id"]
             target_cat_name = target_cat["name"]
 
-        self.repository.update_work_item_category(sheet.db_id, target_cat_id)
-        sheet.category_id = target_cat_id
-        sheet.category = target_cat_name
+        prev_suppress = getattr(self, "_suppress_fs_watcher", False)
+        self._suppress_fs_watcher = True
+        try:
+            moves = work_files.move_sheet_files(
+                old_grp, old_cat_path, new_grp, target_cat_name, sheet.title
+            )
+            if moves:
+                sheet.file_path = str(moves[0][1])
+                if self.repository:
+                    for m in moves:
+                        self.repository.update_attachment_paths_under(str(m[0]), str(m[1]))
+
+            if self.repository and sheet.db_id and target_cat_id is not None:
+                self.repository.update_work_item_category(sheet.db_id, target_cat_id)
+            sheet.category_id = target_cat_id
+            sheet.category = target_cat_name
+        finally:
+            self._suppress_fs_watcher = prev_suppress
 
         self._load_categories_from_db()
         self._refresh_category_combos()
@@ -8904,6 +8484,9 @@ class WorkManagerDialog(QDialog):
         if 0 <= self._active_sheet_index < len(self._open_sheets):
             if self._open_sheets[self._active_sheet_index] == sheet:
                 self.meta_cat_combo.setCurrentText(sheet.category)
+
+        tab_label = next((t["name"] for t in getattr(self, "_category_tabs", []) if t["id"] == target_tab_id), str(target_tab_id))
+        self.show_floating_toast(f"'{sheet.title}' 업무를 '{tab_label}' 탭으로 이동했습니다.")
 
     def _refresh_category_combos(self) -> None:
         self.meta_cat_combo.blockSignals(True)
@@ -8989,18 +8572,23 @@ class WorkManagerDialog(QDialog):
             except Exception:
                 pass
 
-        # 1. DB 카테고리 맵 구축 ((parent_id, name) -> cat_id)
+        # 1. DB 카테고리 맵 구축 ((parent_id, name) -> cat_id, sort_order)
         cat_map: dict[tuple[int | None, str], int] = {}
+        cat_order_map: dict[tuple[int | None, str], int] = {}
         for c in self._category_rows:
             if c.get("tab_id", 1) == tab_id:
-                cat_map[(c.get("parent_id"), c["name"])] = c["id"]
+                key = (c.get("parent_id"), c["name"])
+                cat_map[key] = c["id"]
+                cat_order_map[key] = int(c.get("sort_order") or 0)
 
-        # 2. 기존 시트 인덱싱 (경로, 제목 기반 매칭용)
+        # 2. 기존 시트 인덱싱 (경로, 제목, 정렬순서 기반 매칭용)
         sheets_by_path: dict[str, WorkSheetData] = {}
         sheets_by_title_and_cat: dict[tuple[str, str], WorkSheetData] = {}
         sheets_by_title: dict[str, list[WorkSheetData]] = {}
+        sheet_order_map: dict[int, int] = {}
 
-        for s in self._all_sheets:
+        for idx, s in enumerate(self._all_sheets):
+            sheet_order_map[id(s)] = idx
             if getattr(s, "file_path", None):
                 try:
                     sheets_by_path[Path(s.file_path).resolve().as_posix().lower()] = s
@@ -9078,8 +8666,20 @@ class WorkManagerDialog(QDialog):
                     if ext in SUPPORTED_EXTS:
                         files.append(e)
 
-            subdirs.sort(key=lambda p: p.name)
-            files.sort(key=lambda p: p.name)
+            subdirs.sort(key=lambda p: (cat_order_map.get((parent_cat_id, p.name), 999999), p.name))
+            cur_cat_for_sort = dir_path.name if dir_path != tab_root else (self._categories[0] if self._categories else "일반 업무")
+
+            def _file_sort_key(p: Path):
+                try:
+                    fp = p.resolve().as_posix().lower()
+                except Exception:
+                    fp = p.as_posix().lower()
+                ms = sheets_by_path.get(fp) or sheets_by_title_and_cat.get((cur_cat_for_sort, p.stem))
+                if ms is not None:
+                    return (sheet_order_map.get(id(ms), 999999), p.name)
+                return (999999, p.name)
+
+            files.sort(key=_file_sort_key)
 
             # 1) 서브디렉토리 순회
             for sd in subdirs:
@@ -9260,6 +8860,10 @@ class WorkManagerDialog(QDialog):
                 for c in self._category_rows:
                     if c.get("id") == category_id:
                         return str(c.get("tab_id", 1) or 1)
+            active_tab = int(getattr(self, "_active_category_tab_id", 1) or 1)
+            for c in self._category_rows:
+                if c.get("name") == category_name and int(c.get("tab_id", 1) or 1) == active_tab:
+                    return str(active_tab)
             for c in self._category_rows:
                 if c.get("name") == category_name:
                     return str(c.get("tab_id", 1) or 1)
@@ -9401,28 +9005,34 @@ class WorkManagerDialog(QDialog):
                         pass
                 return
 
-            # 기존 .hwpx 파일이 이미 있으면 절대 빈 본문으로 덮어쓰지 않는다.
-            if dest.exists():
-                return
-
-            if sheet.hwpx_blob:
-                dest.write_bytes(sheet.hwpx_blob)
-            else:
-                hwpx_blob = work_files.build_empty_hwpx(sheet.title or "새 업무")
-                sheet.hwpx_blob = hwpx_blob
-                dest.write_bytes(hwpx_blob)
-                if self.repository and sheet.db_id:
-                    self.repository.upsert_work_item(
-                        work_id=sheet.db_id,
-                        title=sheet.title,
-                        category_name=sheet.category,
-                        category_id=sheet.category_id,
-                        cycle=sheet.cycle,
-                        assignee=sheet.assignee,
-                        deadline=sheet.deadline,
-                        content_text=sheet.content_text or sheet.title,
-                        hwpx_blob=hwpx_blob,
-                    )
+            prev_suppress = getattr(self, "_suppress_fs_watcher", False)
+            self._suppress_fs_watcher = True
+            try:
+                if sheet.hwpx_blob:
+                    dest.write_bytes(sheet.hwpx_blob)
+                    sheet.file_path = str(dest)
+                else:
+                    # 기존 .hwpx 파일이 이미 있으면 절대 빈 본문으로 덮어쓰지 않는다.
+                    if dest.exists():
+                        return
+                    hwpx_blob = work_files.build_empty_hwpx(sheet.title or "새 업무")
+                    sheet.hwpx_blob = hwpx_blob
+                    dest.write_bytes(hwpx_blob)
+                    sheet.file_path = str(dest)
+                    if self.repository and sheet.db_id:
+                        self.repository.upsert_work_item(
+                            work_id=sheet.db_id,
+                            title=sheet.title,
+                            category_name=sheet.category,
+                            category_id=sheet.category_id,
+                            cycle=sheet.cycle,
+                            assignee=sheet.assignee,
+                            deadline=sheet.deadline,
+                            content_text=sheet.content_text or sheet.title,
+                            hwpx_blob=hwpx_blob,
+                        )
+            finally:
+                self._suppress_fs_watcher = prev_suppress
             # 기존에 동일 경로에 잘못 생성된 .txt 파일이 있다면 즉시 정리
             txt_dest = dest.with_suffix(".txt")
             if txt_dest.exists():
@@ -10130,8 +9740,6 @@ class WorkManagerDialog(QDialog):
             grp = self._group_no(target.category, target.category_id)
             catp = self._cat_path(target.category, target.category_id)
             work_files.delete_sheet_file(grp, catp, target.title)
-            for g in ("1", "2", "3", "4", "5"):
-                work_files.delete_sheet_file(g, catp, target.title)
         except Exception as e:
             logger.warning(f"Failed to delete sheet file from disk: {e}")
         if self.repository and target.db_id:
@@ -10442,7 +10050,7 @@ class WorkManagerDialog(QDialog):
             elif action == act_close_all:
                 self._on_close_all_tabs(item)
             elif action == act_delete:
-                self._on_delete_category(cat_name)
+                self._on_delete_category(cat_name, cat_id)
             elif action == act_add_cat:
                 self._on_add_category()
 
@@ -10702,15 +10310,29 @@ class WorkManagerDialog(QDialog):
             self._refresh_category_combos()
             self._refresh_category_tree()
 
-    def _on_delete_category(self, cat_name: str) -> None:
-        """폴더(분류) 및 하위 폴더/문서 전체 삭제"""
-        cat_id = None
-        for row in self._category_rows:
-            if row["name"] == cat_name:
-                cat_id = row["id"]
-                break
-        if cat_id is None:
+    def _on_delete_category(self, cat_name: str, cat_id: int | None = None) -> None:
+        """폴더(분류) 및 하위 폴더/문서 전체 삭제 (현재 탭의 해당 분류만 안전하게 삭제)"""
+        active_tab_id = int(getattr(self, "_active_category_tab_id", 1) or 1)
+        target_row = None
+        if cat_id is not None:
+            for row in self._category_rows:
+                if row["id"] == cat_id:
+                    target_row = row
+                    break
+        if target_row is None:
+            for row in self._category_rows:
+                if row["name"] == cat_name and int(row.get("tab_id", 1) or 1) == active_tab_id:
+                    target_row = row
+                    break
+        if target_row is None:
+            for row in self._category_rows:
+                if row["name"] == cat_name:
+                    target_row = row
+                    break
+        if target_row is None:
             return
+        cat_id = target_row["id"]
+        target_tab_id = int(target_row.get("tab_id", active_tab_id) or active_tab_id)
 
         # 삭제 대상 폴더와 모든 하위 폴더 id 수집
         target_ids = {cat_id}
@@ -10725,7 +10347,12 @@ class WorkManagerDialog(QDialog):
         to_del = [
             s
             for s in self._all_sheets
-            if s.category_id in target_ids or (s.category_id is None and s.category == cat_name)
+            if s.category_id in target_ids
+            or (
+                s.category_id is None
+                and s.category == cat_name
+                and int(self._group_no(s.category, s.category_id) or 1) == target_tab_id
+            )
         ]
         sub_count = len(target_ids) - 1
         msg = f"'{cat_name}' 업무분류(폴더)를 삭제하시겠습니까?\n\n"
@@ -10760,11 +10387,9 @@ class WorkManagerDialog(QDialog):
                     QApplication.processEvents()
 
                 try:
-                    grp = self._group_no(s.category, s.category_id)
+                    grp = str(target_tab_id)
                     catp = self._cat_path(s.category, s.category_id)
                     work_files.delete_sheet_file(grp, catp, s.title)
-                    for g in ("1", "2", "3", "4", "5"):
-                        work_files.delete_sheet_file(g, catp, s.title)
                 except Exception as e:
                     logger.warning(f"Failed to delete sheet file {s.title}: {e}")
 
@@ -10779,16 +10404,14 @@ class WorkManagerDialog(QDialog):
                     self.sheet_tab_bar.removeTab(o_idx)
                     self.sheet_tab_bar.blockSignals(False)
 
-            # 2. 물리적 카테고리 디렉토리(work/ 및 work/attach/) 삭제
+            # 2. 물리적 카테고리 디렉토리(해당 탭의 work/ 및 work/attach/만) 삭제
             for c_info in cats_to_remove:
                 try:
                     c_name = c_info.get("name", "")
                     c_id = c_info.get("id")
-                    grp = str(c_info.get("tab_id", 1) or self._group_no(c_name, c_id))
+                    grp = str(c_info.get("tab_id", target_tab_id) or target_tab_id)
                     catp = self._cat_path(c_name, c_id)
                     work_files.delete_category_dir(grp, catp)
-                    for g in ("1", "2", "3", "4", "5"):
-                        work_files.delete_category_dir(g, catp)
                 except Exception as e:
                     logger.warning(f"Failed to delete category dir {c_info.get('name')}: {e}")
 
@@ -10860,11 +10483,7 @@ class WorkManagerDialog(QDialog):
                                 for m in (m1, m2):
                                     if m:
                                         self.repository.update_attachment_paths_under(str(m[0]), str(m[1]))
-                            try:
-                                grp_work_root = work_files.work_root() / work_files.sanitize_component(str(old_grp), "1")
-                                work_files.prune_empty_parent_dirs(old_dir.parent, grp_work_root)
-                            except Exception:
-                                pass
+                            # 하위 폴더를 밖으로 꺼내도 기존 상위 업무 분류 폴더(빈 폴더)는 유지한다.
 
                 sub_order = 0
                 for k in range(folder_item.childCount()):
@@ -11417,18 +11036,22 @@ class WorkManagerDialog(QDialog):
             self.work_doc_list.addItem(empty_item)
             return
 
+        from taskcalendar.qt_task_manager import is_completed_status
+
         weekdays = ["월", "화", "수", "목", "금", "토", "일"]
         today = date.today()
         for t in tasks:
             cat = t.memo_group or "일반"
             reg_d = t.day or t.start_date
+            is_done = is_completed_status(t.status, self.repository)
             item = QListWidgetItem(t.title or "(제목 없음)")
             item.setData(REL_LEAD_ROLE, f"{reg_d.strftime('%m.%d')} {weekdays[reg_d.weekday()]}" if reg_d else "")
+            item.setData(REL_DONE_ROLE, is_done)
             reply_due = getattr(t, "reply_due", None)
             if reply_due:
                 days = (reply_due - today).days
                 dday = "0" if days == 0 else (f"-{days}" if days > 0 else f"+{-days}")
-                if t.status == "완료":
+                if is_done:
                     level = "done"
                 elif days < 0:
                     level = "over"
@@ -13965,34 +13588,8 @@ class WorkManagerDialog(QDialog):
         )
         dlg.exec()
 
-    def _check_first_time_context_menu_prompt(self) -> None:
-        """업무 관리 첫 진입 시 윈도우 탐색기 연동 여부 안내 모달 표시 (1회 안내)"""
-        if not self.repository:
-            return
-        if self.repository.get_setting("work_context_menu_prompted", "0") != "0":
-            return
-
-        dlg = WorkContextMenuGuideDialog(parent=self, palette=self.palette)
-        accepted = (dlg.exec() == QDialog.DialogCode.Accepted)
-        if accepted:
-            from taskcalendar.desktop_services import register_explorer_context_menus
-            register_explorer_context_menus()
-            self.repository.set_setting("work_enable_context_menu", "1")
-            self.repository.set_setting("work_context_menu_prompted", "1")
-            self.repository.save()
-            QMessageBox.information(
-                self,
-                "연동 완료",
-                "파일 탐색기 우클릭 메뉴가 등록되었습니다.\n문서 또는 폴더를 우클릭하여 업무로 바로 등록할 수 있습니다.\n\n(상단 [설정] 버튼에서 언제든 변경할 수 있습니다)",
-            )
-        else:
-            if dlg.is_dont_ask_checked():
-                self.repository.set_setting("work_context_menu_prompted", "1")
-            self.repository.set_setting("work_enable_context_menu", "0")
-            self.repository.save()
-
     def _open_work_settings(self) -> None:
-        """업무 관리 및 탐색기 연동 환경설정 창 열기"""
+        """업무 관리 환경설정 창 열기"""
         if self.main_window and hasattr(self.main_window, "_open_settings"):
             self.main_window._open_settings(initial_tab="work")
         elif self.repository:
@@ -14011,20 +13608,11 @@ class WorkManagerDialog(QDialog):
                 db_path=self.repository.db_path,
                 current_memo_shortcut=self.repository.get_setting("memo_toggle_shortcut", default_memo_shortcut()),
                 initial_tab="work",
-                work_enable_context_menu=self.repository.get_setting("work_enable_context_menu", "0") == "1",
                 work_copy_attachments_default=self.repository.get_setting("work_copy_attachments_default", "1") != "0",
                 work_delete_attachments_default=self.repository.get_setting("work_delete_attachments_default", "1") != "0",
                 work_default_cycle=self.repository.get_setting("work_default_cycle", "수시"),
             )
             if dlg.exec() and dlg.result:
-                if "work_enable_context_menu" in dlg.result:
-                    new_ctx = bool(dlg.result["work_enable_context_menu"])
-                    self.repository.set_setting("work_enable_context_menu", "1" if new_ctx else "0")
-                    from taskcalendar.desktop_services import register_explorer_context_menus, unregister_explorer_context_menus
-                    if new_ctx:
-                        register_explorer_context_menus()
-                    else:
-                        unregister_explorer_context_menus()
                 if "work_copy_attachments_default" in dlg.result:
                     self.repository.set_setting("work_copy_attachments_default", "1" if dlg.result["work_copy_attachments_default"] else "0")
                 if "work_delete_attachments_default" in dlg.result:
@@ -14119,169 +13707,6 @@ class WorkManagerDialog(QDialog):
         if self._is_loading_sheet or self._active_sheet_index < 0 or self._active_sheet_index >= len(self._open_sheets):
             return
         self._mark_active_sheet_dirty()
-        if hasattr(self, "_law_scan_timer"):
-            self._law_scan_timer.start()
-
-    def _on_law_scan_timer_timeout(self) -> None:
-        """에디터 내용 변경 디바운스 완료 후 법령 근거 스캔"""
-        self._scan_active_sheet_laws()
-
-    def _manual_scan_sheet_laws(self) -> None:
-        """메뉴 등에서 수동으로 법령 근거 및 개정 여부 점검 실행"""
-        self._scan_active_sheet_laws(show_popup_if_empty=True)
-
-    def _scan_active_sheet_laws(self, show_popup_if_empty: bool = False) -> None:
-        """현재 열린 시트에서 법령 근거를 스캔 (UI 블로킹 전혀 없이 비동기 처리)"""
-        if not hasattr(self, "law_banner") or self._active_sheet_index < 0 or self._active_sheet_index >= len(self._open_sheets):
-            if hasattr(self, "law_banner"):
-                self.law_banner.hide()
-            return
-
-        sheet = self._open_sheets[self._active_sheet_index]
-        content = ""
-        try:
-            content = self.editor.get_cached_html()
-        except Exception:
-            pass
-        if not content or len(content.strip()) < 5:
-            content = sheet.content_text or ""
-
-        if not content or not content.strip():
-            self.law_banner.hide()
-            if show_popup_if_empty:
-                QMessageBox.information(self, "법령 근거 점검", "문서 내용이 비어있어 분석할 수 없습니다.")
-            return
-
-        try:
-            # 1단계: 메인 스레드에서 정규식으로 즉시 추출 (0.1ms 소요, UI 블로킹 0)
-            refs = extract_laws_from_text(content, verify_online=False)
-            self._current_law_refs = refs
-
-            if not refs:
-                self.law_banner.hide()
-                if show_popup_if_empty:
-                    QMessageBox.information(
-                        self,
-                        "법령 근거 점검",
-                        "본문에서 감지된 법령 근거(예: 「개인정보 보호법」 제15조 등)가 없습니다.\n\n"
-                        "법령명 또는 법령 조문 번호가 포함되어 있는지 확인하세요.",
-                    )
-                return
-
-            # 이미 모든 항목이 캐시에서 공식명/시행일/조문이 채워져 완성된 상태인지 확인
-            valid_cached_refs = [r for r in refs if r.official_name or r.mst]
-            all_ready = bool(valid_cached_refs) and all(
-                bool(r.latest_enforce_date or r.enforce_date) and (not r.article_no or bool(r.article_text))
-                for r in valid_cached_refs
-            ) and len(valid_cached_refs) == len(refs)
-
-            if all_ready:
-                self._current_law_refs = valid_cached_refs
-                self.law_banner.update_references(valid_cached_refs)
-                if show_popup_if_empty and valid_cached_refs:
-                    self._on_law_compare_requested(valid_cached_refs[0])
-                return
-
-            # 미완성 항목이 있는 경우 2단계로 바뀌지 않도록 백그라운드 조회 완료 후 처음부터 완성된 결과만 한 번에 표시
-            if self._law_enrich_worker and self._law_enrich_worker.isRunning():
-                self._law_enrich_worker.abort()
-
-            self._law_scan_generation += 1
-            gen = self._law_scan_generation
-
-            self._law_enrich_worker = LawEnrichWorker(gen, refs, self)
-            if show_popup_if_empty:
-                self._law_enrich_worker.finished.connect(
-                    lambda g, er: (self._on_law_enrich_finished(g, er), self._on_law_compare_requested(er[0]) if er else QMessageBox.information(self, "법령 근거 점검", "본문에서 감지된 법령 근거가 없습니다."))
-                )
-            else:
-                self._law_enrich_worker.finished.connect(self._on_law_enrich_finished)
-            self._law_enrich_worker.start()
-        except Exception as e:
-            logger.warning(f"Error scanning law references: {e}")
-
-    def _on_law_enrich_finished(self, gen: int, enriched_refs: list[LawReference]) -> None:
-        """백그라운드 스레드에서 온라인 법령 조회가 완료되었을 때 완성된 배너를 한 번에 표시"""
-        if gen != self._law_scan_generation:
-            return  # 사용자가 다른 시트로 이동했거나 새로운 타이핑이 시작됨
-        valid_refs = [r for r in enriched_refs if r.official_name or r.mst]
-        self._current_law_refs = valid_refs
-        if hasattr(self, "law_banner"):
-            if valid_refs:
-                self.law_banner.update_references(valid_refs)
-            else:
-                self.law_banner.hide()
-
-    def _on_law_compare_requested(self, ref: LawReference) -> None:
-        """법령 대조 및 업데이트 다이얼로그 호출"""
-        try:
-            content = ""
-            doc_path = ""
-            if 0 <= self._active_sheet_index < len(self._open_sheets):
-                active_sheet = self._open_sheets[self._active_sheet_index]
-                doc_path = getattr(active_sheet, "file_path", "") or ""
-            try:
-                content = self.editor.get_cached_html()
-            except Exception:
-                pass
-            if not content:
-                if 0 <= self._active_sheet_index < len(self._open_sheets):
-                    content = self._open_sheets[self._active_sheet_index].content_text or ""
-
-            clean_text = html.unescape(re.sub(r"<[^>]+>", " ", content or "")).strip()
-            # 문서 전체 업무 내용을 전달 (최대 4000자까지 안전하게 전달)
-            if len(clean_text) > 4000:
-                matched_str = ref.raw_matched or ref.law_name
-                idx = clean_text.find(matched_str)
-                if idx >= 0:
-                    start = max(0, idx - 200)
-                    end = min(len(clean_text), start + 3800)
-                    context_snippet = clean_text[start:end].strip()
-                else:
-                    context_snippet = clean_text[:4000].strip()
-            else:
-                context_snippet = clean_text
-
-            dlg = LawComparisonDialog(
-                ref=ref,
-                doc_context=context_snippet,
-                all_refs=self._current_law_refs,
-                on_apply_update=self._apply_law_update_to_editor,
-                parent=self,
-                doc_path=doc_path,
-            )
-            dlg.exec()
-        except Exception as e:
-            logger.error(f"Error opening law comparison dialog: {e}", exc_info=True)
-            QMessageBox.warning(self, "법령 대조 안내", f"법령 대조 창을 여는 중 오류가 발생했습니다:\n{e}")
-
-    def _apply_law_update_to_editor(self, original_matched: Any, replacement_text: str = "") -> None:
-        """최신 법령 조문을 현재 에디터에 스마트 치환 또는 삽입 (단일 문구 및 복수 문맥 리스트 모두 지원)"""
-        try:
-            pairs: list[tuple[str, str]] = []
-            if isinstance(original_matched, list):
-                pairs = [(str(o).strip(), str(r).strip()) for o, r in original_matched if o and r]
-            elif original_matched and replacement_text:
-                pairs = [(str(original_matched).strip(), str(replacement_text).strip())]
-
-            applied = False
-            if pairs and hasattr(self.editor, "apply_text_replacements"):
-                try:
-                    self.editor.apply_text_replacements(pairs)
-                    applied = True
-                except Exception as ex:
-                    logger.debug(f"apply_text_replacements failed: {ex}")
-
-            if not applied:
-                if pairs:
-                    fallback_txt = "\n\n".join(r for _, r in pairs)
-                    self.editor.insert_text_at_cursor(fallback_txt)
-                elif replacement_text:
-                    self.editor.insert_text_at_cursor(replacement_text)
-
-            self._mark_active_sheet_dirty()
-        except Exception as e:
-            logger.error(f"Failed to apply law update: {e}")
 
     def _open_search_bar(self) -> None:
         """단축키(Ctrl+F)로 검색창 포커스"""
@@ -15017,7 +14442,13 @@ class WorkManagerDialog(QDialog):
         if hasattr(self, "editor") and hasattr(self.editor, "apply_palette"):
             self.editor.apply_palette(self.palette)
 
-    def apply_palette(self, palette: dict[str, str]) -> None:
+    def apply_palette(self, palette: dict[str, str], *, force: bool = False) -> None:
+        from taskcalendar.fonts import ui_font_scale
+
+        key = (tuple(sorted((str(k), str(v)) for k, v in palette.items())), ui_font_scale())
+        if not force and getattr(self, "_applied_palette_key", None) == key:
+            return
+        self._applied_palette_key = key
         self.palette = palette
         if hasattr(self, "window_switcher"):
             self.window_switcher.apply_palette(palette)

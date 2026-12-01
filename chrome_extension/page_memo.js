@@ -680,7 +680,9 @@
         return result;
       };
     });
-    window.setInterval(onUrlMaybeChanged, 1500);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) onUrlMaybeChanged();
+    });
 
     var resizeTimer = null;
     window.addEventListener('resize', function () {

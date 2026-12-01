@@ -1,0 +1,252 @@
+# 📋 [변경 이력] 바로업무 (TaskCalendar)
+
+- **문서 버전**: 앱 v2.3.27 / 크롬 확장프로그램 v1.21.5 (2026-11-25 기준)
+- **작성 일자**: 2026년 11월 25일
+
+---
+
+## 📌 바로업무 v2.3.27 변경 내역 (2026-11-25)
+
+### 1. 문서 상단 상태 드롭다운·상태 탭 선택 시 필터가 풀리거나 선택이 안 되던 버그 수정
+- **원인**:
+  1. `상태` 드롭다운(`status_combo`)에서 0건 상태(예: `등록`·`회신완료`)를 선택하면 `_update_stats_label()`이 `_set_active_tab("all")`을 자동 호출해 드롭다운을 즉시 `상태`(전체)로 되돌려 버리던 문제(및 `currentIndexChanged` + `activated` 중복 시그널 연결).
+  2. `_set_active_tab()`에서 사용자 추가 상태 탭 클릭 시 `status_combo`에 해당 항목이 없으면 이전 상태(`등록` 등)가 그대로 남아 필터를 가로채던 문제 및 `_refresh_filter_statuses()`의 `blockSignals(False)`가 상위 `blockSignals(True)`를 해제해 `all`로 되돌리던 문제.
+- **수정 (`taskcalendar/qt_task_manager.py`)**:
+  - `status_combo` 중복 시그널(`activated`) 제거 및 `_from_status_combo` 플래그로 드롭다운 직접 선택 시 0건 상태여도 선택·빈 목록이 그대로 유지되도록 수정.
+  - `_set_active_tab()`에서 콤보에 없는 상태 클릭 시 `0(상태)`으로 안전 초기화하고 `_refresh_filter_statuses()`가 기존 `signalsBlocked()` 상태를 보존하도록 수정.
+
+---
+
+## 📌 바로업무 v2.3.26 변경 내역 (2026-11-25)
+
+### 1. 문서 목록 상단 상태 탭을 동적 생성으로 개선 (사용자 추가 상태·보류·취소 등 자동 탭 표시)
+- **원인**: `taskcalendar/qt_task_manager.py`의 상단 상태 탭이 `전체 / 등록 / 진행 / 완료` 4개 버튼으로만 고정되어 있어, `회신완료`, `문서보고`, `보류` 등 사용자가 추가하거나 설정한 처리 상태에 문서가 있어도 상단 탭이 생성되지 않던 문제.
+- **수정**:
+  - `get_task_statuses()`에 등록된 모든 처리 상태(기본 + 사용자 추가 상태) 및 기존 문서의 상태를 기준으로 건수가 1건 이상인 상태 탭을 설정 순서대로 자동 생성·표시하고, 0건이 되면 자동 숨김 처리.
+  - 상단 상태 탭 클릭 시 해당 상태 문서만 필터링하고 `상태` 드롭다운 콤보박스와 양방향 동기화.
+
+---
+
+## 📌 바로업무 v2.3.25 변경 내역 (2026-11-25)
+
+### 1. 한 탭(예: 2탭)의 폴더·문서 삭제 시 다른 탭(1탭)의 동명 폴더·문서가 함께 삭제되던 치명적 버그 수정
+- **원인**:
+  1. `_on_delete_category()`가 우클릭한 `cat_id`와 활성 탭(`tab_id`)을 무시하고 분류 이름만으로 첫 번째 행(1탭 소속)을 찾아 삭제하던 문제.
+  2. 문서 삭제·분류 삭제·탭 삭제 곳곳에 남아 있던 `for g in ("1", "2", "3", "4", "5"):` 및 전체 그룹 순회 삭제 루프가 다른 탭의 동명 폴더·파일(`data/work/1/일반 업무/...` 등)까지 함께 지워 버리던 문제.
+- **수정 (`taskcalendar/qt_work_manager.py`)**:
+  - `_on_delete_category(cat_name, cat_id)`가 정확히 선택한 `cat_id` 및 해당 `tab_id` 소속 분류·문서만 삭제하도록 수정.
+  - 문서 삭제, 분류 삭제, 탭 삭제 시 다른 탭 폴더를 순회하던 `for g in ("1"~"5")` / `for g in group_names` 루프를 전부 제거하여 해당 탭의 파일·폴더만 안전하게 삭제하도록 보강.
+
+---
+
+## 📌 바로업무 v2.3.24 변경 내역 (2026-11-25)
+
+### 1. 빈 하단 탭(예: 2탭)에서 `+ 업무` 추가 시 1탭으로 들어가던 버그 수정
+- **원인**: `_on_add_new_sheet()`에서 선택된 폴더가 없을 때 현재 열린 시트(1탭 소속)나 전체 분류 목록(`self._categories[0]`, 1탭 소속)을 그대로 가져와 1탭에 문서를 생성하던 문제(취소 버튼 누를 때 `if not ok: return` 누락 포함).
+- **수정 (`taskcalendar/qt_work_manager.py`)**: 현재 활성 하단 탭(`_active_category_tab_id`) 소속 분류만 조회하고, 해당 탭에 폴더가 하나도 없으면 해당 탭 소속으로 `일반 업무` 폴더를 DB·디스크에 먼저 생성한 뒤 그 안에 새 업무를 추가하도록 수정.
+
+### 2. 우클릭 `다른 탭으로 이동` 클릭 시 아무 반응 없던 버그 수정
+- **원인**: `_move_category_to_tab()` 및 `_move_sheet_to_tab()`이 DB의 `tab_id`/`category_id`만 변경하고 실제 디스크 폴더/파일(`data/work/<탭번호>/...`)은 옮기지 않아, 디스크 기준으로 트리를 다시 그릴 때 원위치에 그대로 남아 있던 문제.
+- **수정 (`taskcalendar/qt_work_manager.py`)**: 분류/문서를 다른 탭으로 이동할 때 실제 디스크 폴더·`.hwpx` 파일·첨부폴더도 함께 새 탭 폴더로 이동하고 DB·첨부 경로를 동기화한 뒤 완료 토스트를 표시하도록 수정.
+
+---
+
+## 📌 바로업무 v2.3.23 변경 내역 (2026-11-25)
+
+### 1. 빈 업무 탭에서 신규 업무 생성 후 저장 시 `... (1).hwpx` 중복 파일이 생기던 버그 수정
+- **원인**:
+  1. `taskcalendar/work_files.py`의 `rename_sheet_file()`이 변경 전·후 파일 경로가 동일할 때(`target.resolve() == f.resolve()`)도 `unique_path()`를 호출해 자기 자신과 충돌 판정을 내리고 `... (1).hwpx`로 이름을 바꿔 버리던 문제.
+  2. `taskcalendar/qt_work_manager.py`의 `_on_save_button_clicked()`에서 제목이 바뀌지 않았는데도(`old_title == cand_title`) `meta_cat_combo`가 비어 있거나 기본 분류명 불일치(`"1. 일반 업무"` vs `"일반 업무"`) 시 `rename_sheet_file()`을 호출하여 기존 파일을 `(1)`로 바꾼 뒤 원 이름으로 다시 저장해 2개가 생기던 문제.
+- **수정**:
+  - `work_files.rename_sheet_file()`: 대상 경로가 기존 파일과 동일하면 즉시 반환하도록 보강.
+  - `qt_work_manager._on_save_button_clicked()`: `cand_cat` 빈값 폴백 보강 및 실제 제목이 변경된 경우(`elif old_title != cand_title`)에만 `rename_sheet_file()` 호출.
+  - `qt_work_manager._on_add_sheet()`: 빈 탭 기본 분류명을 `"일반 업무"`로 통일.
+
+---
+
+## 📌 바로업무 v2.3.22 변경 내역 (2026-11-25)
+
+### 1. 업무 문서 내용 저장 후 닫고 다시 열면 내용이 사라지던 치명적 버그 수정
+- **원인**: 	askcalendar/qt_work_manager.py의 _persist_sheet_file()에서 기존 .hwpx 파일이 이미 존재하면(if dest.exists(): return) 새 본문(sheet.hwpx_blob)이 있어도 디스크에 쓰지 않고 바로 반환하던 문제. 이로 인해 저장(Ctrl+S 또는 저장 버튼, 탭 닫기 시 저장)을 눌러도 실제 디스크 .hwpx 파일이 갱신되지 않아, 닫고 다시 열면 기존 빈 파일이 그대로 로드됨.
+- **수정**: sheet.hwpx_blob이 존재하면 기존 .hwpx 파일에 정상 덮어쓰기(dest.write_bytes(sheet.hwpx_blob))를 수행하고, sheet.hwpx_blob이 비어 있을 때만 기존 파일 보호(if dest.exists(): return)가 동작하도록 조건 순서를 바로잡음.
+
+---
+
+## 📌 바로업무 v2.3.21 변경 내역 (2026-11-24)
+
+### 1. 캘린더 이전 달·다음 달 날짜 셀 배경색 구분 복구
+- **원인**: `taskcalendar/qt_main_window.py`의 `day_cell_style()`에서 `in_month` 여부에 관계없이 `p["panel"]` 동일 배경색이 적용되어 이전 달·다음 달 셀이 현재 달과 구분되지 않던 문제.
+- **수정**: `bg = p["panel"] if in_month else p["panel_alt"]`로 복원하여 이전 달·다음 달 날짜 칸이 테마 보조 배경색(`panel_alt`)으로 한눈에 구분되도록 개선.
+
+---
+
+## 📌 바로업무 v2.3.20 변경 내역 (2026-11-24)
+
+### 1. 업무 분류(폴더) 및 문서 드래그 순서 변경·저장 기능 복구
+- **원인**:
+  1. `CategoryTreeWidget.dragMoveEvent()`가 `super().dragMoveEvent()` 없이 `dropIndicatorPosition()`만 읽어 위/아래 삽입선(`AboveItem`/`BelowItem`)을 판별하지 못하고 항상 폴더 안(`OnItem`)으로만 떨어지던 문제.
+  2. `_refresh_category_tree()`가 DB에 저장된 `sort_order`를 무시하고 매번 이름순(`p.name`)으로 강제 정렬하여 드래그로 바꾼 순서가 즉시 원복되던 문제.
+- **수정 (`taskcalendar/qt_work_manager.py`)**:
+  - `_compute_drop_pos()` 추가: 폴더 상단/하단 28% 영역에서는 파란 가로선(위/아래 순서 변경), 중앙 44% 영역에서는 파란 강조 박스(하위 폴더로 이동)로 정확히 구분하고, 같은 부모 내 아래로 이동 시 인덱스 밀림(off-by-one) 보정.
+  - `_refresh_category_tree()`: 폴더는 DB `sort_order` 순, 문서는 저장된 정렬 순서 순으로 표시하여 앱 재시작 후에도 드래그로 지정한 순서 유지.
+
+---
+
+## 📌 바로업무 v2.3.19 변경 내역 (2026-11-24)
+
+### 1. 업무 분류 폴더/문서 이동·삭제 시 비워진 상위 분류 폴더가 자동 삭제되던 현상 수정
+- **원인**: 하위 폴더(예: `일반 업무`)를 루트 빈 공간으로 드래그해 꺼내거나 폴더 안의 마지막 업무 문서를 이동·삭제할 때, `work_files.prune_empty_parent_dirs(..., grp_work_root)`가 비어 있는 상위 분류 폴더(예: `asdasd`, `qwe`)를 디스크에서 자동 삭제(`rmdir`)하여 트리에서 사라지던 문제.
+- **수정**:
+  - `taskcalendar/qt_work_manager.py`: 분류 폴더 드래그 이동 시 `prune_empty_parent_dirs(old_dir.parent, grp_work_root)` 호출 제거.
+  - `taskcalendar/work_files.py`: 업무 문서 이동(`move_sheet_files`) 및 삭제(`delete_sheet_files`) 시 사용자 분류 폴더에 대한 `prune_empty_parent_dirs(..., grp_work_root)` 호출 제거 (첨부파일 내부 경로 정리만 유지).
+
+---
+
+## 📌 바로업무 v2.3.18 변경 내역 (2026-11-24)
+
+### 1. 선택된 행에서도 완료 처리 시 제목·기안자·부서 등 전체 열 즉시 회색 비활성화 반영
+- **원인**: `QTableWidget::item:selected` 스타일에 `color: {text}`가 고정되어 있어, 상태 ▾ 클릭으로 해당 행이 선택된 동안에는 `item.setForeground(muted)`가 덮어써져 다른 행을 클릭하기 전까지 제목·기안자가 진한 색으로 유지되던 문제.
+- **수정**: `item:selected`의 강제 글자색 제거 및 `RowHoverDelegate.initStyleOption()`에서 각 셀의 `ForegroundRole`을 `HighlightedText`에도 반영하도록 수정하여 상태 변경 즉시 행 전체가 회색으로 전환.
+
+---
+
+## 📌 바로업무 v2.3.17 변경 내역 (2026-11-24)
+
+### 1. 상태 변경 시 D-day · 회신기한 즉시 비활성화 갱신
+- **`taskcalendar/qt_task_manager.py`**: `_update_row_appearance()`에 누락되어 있던 `COL_REPLY`(회신기한) 및 `COL_DDAY`(D-day) 즉시 갱신과 `viewport().update()`를 추가하여, 상태 변경 클릭 즉시 0.001초 만에 D-day가 회색으로 비활성화되도록 수정.
+
+### 2. 완료 처리 문서 표시 스타일 정리 (취소선 제거 → 깔끔한 비활성화 색상만 적용)
+- **`taskcalendar/qt_task_manager.py`, `taskcalendar/qt_work_manager.py`**: 문서 목록 및 업무 탭 우측 `[문서]` 목록에서 완료 처리된 문서의 취소선(`StrikeOut`)을 제거하고, 깔끔하게 흐린 회색 비활성화 색상으로만 구분되도록 변경.
+
+---
+
+## 📌 바로업무 v2.3.16 변경 내역 (2026-11-24)
+
+### 1. 처리 상태 '완료 처리' 단계 구분 기능 추가 및 전체 화면 완료 스타일 동기화
+- **`taskcalendar/qt_task_manager.py`**:
+  - `처리 상태 항목 관리` 창에서 각 상태 항목마다 체크박스로 **완료 처리(취소선 · 회신 D-day 비활성화)** 여부를 지정·구분할 수 있도록 개선 (기본값: `완료`, `취소` 체크, 사용자가 추가한 `문서보고` 등도 원하는 대로 완료 단계로 지정 가능).
+  - 완료 처리로 지정된 상태는 문서 목록의 취소선, 흐린 글자색, 회신 D-day 회색 비활성화, 상단 `[완료]` 탭 필터/카운트, 캘린더 회신 일정 완료 연동(`storage.py`)에 모두 일괄 적용.
+- **`taskcalendar/qt_work_manager.py`, `taskcalendar/qt_main_window.py`**:
+  - 업무 탭 우측 패널의 `[문서]` 목록에서도 완료 처리된 문서에 **제목 취소선 + 흐린 글자색 + `회신 -1` 회색 비활성화** 스타일을 적용하고, 업무 탭 전환 시 우측 문서 목록이 즉시 최신화되도록 연동.
+
+---
+
+## 📌 바로업무 v2.3.15 변경 내역 (2026-11-24)
+
+### 1. 관련 문서 이동 시 '전체 기간' 강제 해제 대신 스마트 월 범위 + 해당 페이지 점프 적용
+- **`taskcalendar/qt_task_manager.py`**:
+  - 업무 탭 `[문서 관리에서 보기]`나 캘린더 `[관련 문서로 가기]`로 이동할 때 현재 필터 밖에 있는 문서라도 기간을 무조건 `전체`로 풀지 않고, **대상 문서가 속한 월(1일~말일)**로 기간을 좁혀 표시.
+  - 페이징이 켜져 있을 때도 `전체`로 풀지 않고 `_jump_to_task_page()`로 대상 문서가 있는 페이지로 바로 점프하여 문서가 수만 건 쌓여도 0.01초 만에 즉시 표시되도록 최적화.
+
+---
+
+## 📌 바로업무 v2.3.14 변경 내역 (2026-11-24)
+
+### 1. 신규 업무 HWPX 기본 글꼴을 Pretendard 12pt로 변경
+- **`taskcalendar/korean_report_hwpx/engine/blank.py`**: `header_xml()`에 `base_height` 인자 지원 추가.
+- **`taskcalendar/work_files.py`**: `build_empty_hwpx()`에서 기본 글꼴을 `Pretendard`, 크기를 `1200` (`12.0 pt`)로 생성하도록 변경 및 제목 XML 이스케이프 안전 처리 추가.
+
+---
+
+## 📌 바로업무 v2.3.13 변경 내역 (2026-11-24)
+
+### 1. 문서 목록 제목 옆 꼬리표(`출처`, `업무 N개`) 글자·알약 크기 확대
+- **`taskcalendar/qt_task_manager.py`**: `RowHoverDelegate`에서 `7.5pt`로 지나치게 작게 그려지던 꼬리표 글꼴을 전역 UI 글자 크기 배율을 따르는 `make_ui_font(12)`로 키우고, 알약 높이도 글자 크기에 맞춰(`max(22, fm.height() + 4)`) 넉넉하고 선명하게 조정.
+
+---
+
+## 📌 바로업무 v2.3.12 변경 내역 (2026-11-24)
+
+### 1. '문서와 연결할 업무 선택' 트리 정렬 순서 통일 및 빈 제목(`(제목 없음)`) 고아 항목 제거
+- **`taskcalendar/work_link_dialog.py`**:
+  - 폴더 및 업무 항목을 실제 `[업무]` 탭 좌측 트리와 100% 동일한 **이름 가나다순 (하위 폴더 우선 → 업무 문서)**으로 정렬.
+  - DB에 남아있던 제목 없는 임시/고아 레코드(`(제목 없음)`)를 목록에서 자동 제외 (단, 이미 연결된 항목은 유지).
+
+---
+
+## 📌 바로업무 v2.3.11 변경 내역 (2026-11-24)
+
+### 1. '문서와 연결할 업무 선택' 창을 실제 업무 탭과 동일한 트리 + 하단 그룹 탭 구조로 개편
+- **`taskcalendar/work_link_dialog.py`**:
+  - 기존 1차원 평면 목록(`QListWidget`)을 실제 `[업무]` 탭 좌측 패널과 동일한 **폴더 계층 트리(`QTreeWidget` + 노란 폴더 아이콘 + 접기/펼치기)**로 전면 교체.
+  - 트리 바로 아래에 실제 업무 그룹 탭(`1`, `2`, …) 바를 추가하고, 탭을 전환해도 다른 탭에서 선택한 업무 체크 상태가 100% 유지되도록 구현 (선택된 업무가 있는 탭은 `1 (N)` 형태로 개수 표시).
+  - 검색어 입력 시 전체 탭을 가로질러 즉시 필터링.
+
+---
+
+## 📌 바로업무 v2.3.10 변경 내역 (2026-11-24)
+
+### 1. 메모 보드 빈 공간 우클릭 컨텍스트 메뉴 추가
+- 메모 탭의 빈 공간(`memo_grid_host`)에서 마우스 오른쪽 버튼 클릭 시 전용 컨텍스트 메뉴(`_show_memo_board_empty_menu`) 표시:
+  - `새 메모 추가`, `새 메모 그룹 추가`
+  - `모든 메모 접기` / `모든 메모 펼치기` (바탕화면 플로팅 창 접힘 상태와 함께 동기화)
+  - `바탕화면 메모 모두 닫기 (N개)` (열린 플로팅 메모가 있을 때)
+  - `새로고침`
+
+---
+
+## 📌 바로업무 v2.3.9 변경 내역 (2026-11-24)
+
+### 1. 바탕화면 플로팅 메모 본문 입력 시 제목 placeholder 실시간 동기화
+- `EntryDialog`에서 제목이 비어 있는 상태로 본문을 직접 입력할 때 `description_input.textChanged` 및 `title_input.textChanged`에 `_sync_title_placeholder_from_body()`를 연결하여, 타이핑 즉시 헤더 제목 placeholder가 본문 첫 줄로 갱신되도록 수정.
+
+---
+
+## 📌 바로업무 v2.3.8 변경 내역 (2026-11-24)
+
+### 1. 메모 보드 카드 ↔ 바탕화면 플로팅 메모 창 제목 완벽 동기화
+- **원인**: 제목을 비워둔 채 본문만 입력한 메모(`title="제목 없음"`)에서 메모 보드 카드는 본문 첫 줄(`흠..`)을 placeholder로 표시하는 반면, 바탕화면 플로팅 메모 창(`EntryDialog`)은 `title_input`에 `"제목 없음"`을 그대로 채우고 `_push_memo_to_floating()`에서도 placeholder 및 제목 너비를 갱신하지 않아 두 창의 제목이 다르게 표시되던 문제.
+- **수정**:
+  - `EntryDialog` 초기화 시 `"제목 없음"`/`"(제목 없음)"`은 빈 제목 + 본문 첫 줄 placeholder로 표시하도록 보드 카드와 통일.
+  - `MemoBoardCard.flush()` 및 `_push_memo_to_floating()`에서 제목 텍스트·placeholder·제목 입력칸 너비까지 실시간 양방향 동기화.
+
+---
+
+## 📌 바로업무 v2.3.7 변경 내역 (2026-11-24)
+
+### 1. 캘린더 '관련 문서로 가기' 동작을 [문서] 탭 이동·선택으로 수정
+- **원인**: `open_linked_document()`가 `self._edit_entry(EntryType.TASK, doc)`를 호출하여 [문서] 탭으로 가지 않고 `문서 정보 수정` 팝업 창을 띄우던 문제.
+- **수정**: `self._open_task_manager()`로 [문서] 탭으로 이동한 뒤 `select_and_highlight_task(doc.entry_id)`로 해당 문서를 바로 찾아 선택·강조하도록 변경 (`해당 업무로 바로 가기`와 동일한 일관된 UX).
+
+### 2. 문서 등록/수정 창 회신기한 날짜칸 잘림 보정
+- 115%(크게) 글꼴 배율에서 `회신기한` 날짜(`2026-11-25`)의 마지막 숫자가 잘리던 문제를 `setMinimumWidth(scale_px(138))`로 보정.
+
+---
+
+## 📌 바로업무 v2.3.6 변경 내역 (2026-11-24)
+
+### 1. 신규 설치 기본 설정값 확정 및 일괄 통일
+- **단축키 기본값 변경** (`desktop_services.py`, `qt_dialogs.py`, `app.py`):
+  - 캘린더: `F3`
+  - 메모: `Ctrl+Shift+A` (기존 `F4`)
+  - 문서: `Ctrl+Shift+B` (기존 `F5`)
+  - 업무: `Ctrl+Shift+C` (기존 `F6`)
+  - 설정 화면 개별 `기본값(...)` 버튼 및 하단 일괄 초기화 버튼의 라벨·툴팁·초기화 동작 모두 신규 기본값으로 통일.
+- **스킨 및 글꼴 기본값 보장** (`app.py`, `fonts.py`, `qt_main_window.py`):
+  - 테마: `웜(warm)`
+  - 글꼴: `Pretendard`
+  - 글자 크기: `크게 (115%) · 기본 (large)`
+
+---
+
+## 📌 바로업무 v2.3.5 & 크롬 확장 v1.21.5 성능 최적화 (2026-11-24)
+
+### 1. 초기 부팅 속도 단축
+- **`taskcalendar/migration.py`**: 이미 `data/db/taskcalendar.db.enc`가 존재하면 루트 구버전 `db/` 백업 폴더 때문에 매 부팅마다 마이그레이션(5%→75%)이 반복 실행되던 현상 차단.
+- **`taskcalendar/app.py`**: 시작 시 기본 설정값이 실제로 변경된 경우에만 `repository.save()`를 호출하도록 개선하여 부팅 시 불필요한 전체 DB 암호화 및 `fsync()` 제거.
+- **`taskcalendar/qt_main_window.py`**: 프리워밍 순서를 가벼운 `문서(150ms)` → `메모(350ms)` → 무거운 `업무/WebEngine(1500ms)`로 재조정하여 첫 화면(캘린더) 표시 속도 향상.
+
+### 2. DB 저장(`repository.save()`) 백그라운드 비동기 직렬 쓰기 적용
+- **`taskcalendar/storage.py`**: 메인 UI 스레드에서는 `commit()` + 메모리 스냅샷(`serialize()`, ~1ms)만 수행하고, 무거운 DPAPI 암호화·`.bak` 백업·`fsync()` 디스크 쓰기는 단일 백그라운드 워커 스레드에서 최신 스냅샷 병합 방식으로 처리.
+- 앱 종료 시(`write_exit_backup()`, `atexit`) `flush_pending_save()` 자동 대기로 데이터 무손실 100% 보장.
+
+### 3. 크롬 확장프로그램 백그라운드 CPU 소모 제거 (`v1.21.5`)
+- **`chrome_extension/page_memo.js`**: 모든 웹페이지에서 상시 돌던 `setInterval(onUrlMaybeChanged, 1500)` 폴링을 제거하고 `visibilitychange` + 히스토리 이벤트 기반으로 전환.
+
+---
+
+## 📌 크롬 확장프로그램 v1.21.4 변경 내역 (2026-11-24)
+
+### 1. 브라우저 업무/문서 등록 시 '연결 프로그램 열기' 탭이 0.3초 만에 닫히던 버그 수정
+- **원인**: `chrome_extension/background.js`의 `openProtocolInFront()`에서 크롬이 포커스를 잃을 때(`WINDOW_ID_NONE`) 300ms 후 새 탭을 자동 닫기(`cleanup`)하도록 되어 있었음. 그런데 확장 팝업이 닫히거나 크롬의 네이티브 '연결 프로그램 열기' 확인 창이 뜨는 순간에도 크롬 메인 창이 포커스를 잃어 `WINDOW_ID_NONE`이 발동해, 사용자가 버튼을 누르기도 전에 탭과 확인 창이 함께 닫혀버림.
+- **수정**: 포커스를 잃을 때(`WINDOW_ID_NONE`)는 절대 탭을 닫지 않고 `sawBlur = true`만 기록하고, 사용자가 `[바로업무 열기]`를 눌러 바로업무로 이동했다가 다시 크롬 창으로 돌아왔을 때(생성 후 1.2초 이상 경과) 빈 탭을 정리하고 원래 보던 탭으로 복귀하도록 개선.

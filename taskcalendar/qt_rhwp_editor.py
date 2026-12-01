@@ -5,6 +5,7 @@ import http.server
 import json
 import logging
 import os
+import re
 import socket
 import threading
 from pathlib import Path
@@ -74,10 +75,31 @@ _PRETENDARD_DEFAULTS_JS = """
 """
 
 try:
+    from PySide6.QtWebEngineCore import QWebEngineUrlRequestInterceptor
     from PySide6.QtWebEngineWidgets import QWebEngineView
     _HAS_WEBENGINE = True
 except ImportError:
     _HAS_WEBENGINE = False
+
+# 편집기 JS 안의 인터넷 웹글꼴 주소(https://호스트/). 서빙할 때 로컬 경로로 바꿔 인터넷 요청이 생기지 않게 한다
+# (로컬에 없는 글꼴이라 404 → PC 글꼴로 대체 표시).
+_WEB_URL_PREFIX = re.compile(rb"https://[A-Za-z0-9.-]+/")
+_OFFLINE_FONT_PREFIX = b"/fonts/_offline/"
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1", "[::1]")
+
+if _HAS_WEBENGINE:
+
+    class _LocalOnlyInterceptor(QWebEngineUrlRequestInterceptor):
+        """한글 편집기 화면이 PC 밖(인터넷)으로 요청을 보내지 못하게 막는다."""
+
+        def interceptRequest(self, info) -> None:  # noqa: N802 (Qt override)
+            url = info.requestUrl()
+            scheme = url.scheme().lower()
+            if scheme in ("data", "blob", "about", "qrc"):
+                return
+            if scheme in ("http", "https", "ws", "wss") and url.host().lower() in _LOOPBACK_HOSTS:
+                return
+            info.block(True)
 
 
 def _decode_wasm_from_png(png_path: Path) -> bytes | None:
@@ -185,6 +207,17 @@ class _QuietStudioHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_GET(self) -> None:
         clean_path = self.path.split("?")[0]
+        if clean_path.endswith(".js"):
+            js_path = Path(self.translate_path(self.path))
+            if js_path.is_file():
+                # 인터넷 웹글꼴 주소를 로컬 경로로 바꿔서 내보낸다 (예전 JS 가 남아 있는 PC 대비).
+                body = _WEB_URL_PREFIX.sub(_OFFLINE_FONT_PREFIX, js_path.read_bytes())
+                self.send_response(200)
+                self.send_header("Content-Type", "application/javascript")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
         if clean_path == "/api/current_doc":
             server = RhwpStudioServer.get_instance()
             blob = server.get_current_blob()
@@ -272,9 +305,10 @@ class RhwpStudioServer:
         logger.info("Local rhwp-studio server running on port %d", self.port)
 
     def get_url(self) -> str:
+        # 로컬 서버가 없으면 인터넷 주소로 대신 열지 않는다 (외부 코드 실행 방지).
         if self.port > 0:
             return f"http://127.0.0.1:{self.port}/index.html"
-        return "https://edwardkim.github.io/rhwp/"
+        return ""
 
 
 class RhwpEditorWidget(QWidget):
@@ -352,8 +386,17 @@ class RhwpEditorWidget(QWidget):
             self.web_view.loadFinished.connect(self._on_load_finished)
             self.web_view.titleChanged.connect(self._on_web_title_changed)
 
+            self._local_only = _LocalOnlyInterceptor(self.web_view)
+            self.web_view.page().setUrlRequestInterceptor(self._local_only)
+
             studio_url = self.server.get_url()
-            self.web_view.setUrl(QUrl(studio_url))
+            if studio_url:
+                self.web_view.setUrl(QUrl(studio_url))
+            else:
+                self.web_view.setHtml(
+                    "<p style='font-family:sans-serif;color:#555;padding:24px'>"
+                    "한글 편집기를 열 수 없습니다. 바로업무를 다시 실행해 주세요.</p>"
+                )
             self.stack_layout.addWidget(self.web_view)  # Index 1: 에디터 뷰
             self._fallback_editor = None
         else:
@@ -382,31 +425,6 @@ class RhwpEditorWidget(QWidget):
                 )
         elif title.startswith("rhwp_pii:check:"):
             self.personalInfoCheckRequested.emit()
-        elif title.startswith("rhwp_ai:translate:"):
-            self._handle_ai_preset_from_web("translate")
-        elif title.startswith("rhwp_ai:chat:"):
-            self.open_ai_chat()
-        elif title.startswith("rhwp_ai:analyze:"):
-            self.open_ai_analyze()
-        elif title.startswith("rhwp_ai:preset:"):
-            # rhwp_ai:preset:<preset_name>:<timestamp>
-            parts = title.split(":")
-            preset_name = parts[2] if len(parts) > 2 else "gongmun"
-            self._handle_ai_preset_from_web(preset_name)
-        elif title.startswith("rhwp_ai:req:"):
-            if self.web_view:
-                # JS 객체를 그대로 반환하면 PySide6 이 빈 문자열로 변환해 버린다.
-                # 반드시 JSON 문자열로 변환한 뒤 파이썬에서 json.loads 로 파싱한다.
-                self.web_view.page().runJavaScript(
-                    "JSON.stringify(window._rhwpAiGetPendingRequest())",
-                    self._handle_ai_request_from_js,
-                )
-        elif title.startswith("rhwp_ai:stop:"):
-            self._handle_ai_stop()
-        elif title.startswith("rhwp_ai:law:"):
-            self._open_law_search()
-        elif title.startswith("rhwp_ai:settings:"):
-            self._open_ai_settings()
         elif title.startswith("rhwp_doc:copy_image:"):
             self.copy_document_as_image()
         elif title.startswith("rhwp_doc:image_ready:"):
@@ -600,20 +618,6 @@ class RhwpEditorWidget(QWidget):
             self.bookmarkAdded.emit(cleaned)
             self.contentChanged.emit()
 
-    def _open_law_search(self) -> None:
-        """우클릭 「법령 찾기」 — 국가법령정보센터에서 법령 검색"""
-        if not self.web_view:
-            return
-        # 선택된 텍스트가 있으면 검색어로 사용
-        query = ""
-        try:
-            self.web_view.page().runJavaScript(
-                "JSON.stringify(window._rhwpLawQuery || '')",
-                lambda v: self._launch_law_search(self._parse_js_str(v)),
-            )
-        except Exception:
-            self._launch_law_search("")
-
     @staticmethod
     def _parse_js_str(value: Any) -> str:
         if isinstance(value, (bytes, bytearray)):
@@ -625,72 +629,6 @@ class RhwpEditorWidget(QWidget):
             except Exception:
                 return ""
         return ""
-
-    def _launch_law_search(self, initial_query: str) -> None:
-        from taskcalendar.law_search_dialog import LawSearchDialog
-
-        dlg = LawSearchDialog(self, palette=self.palette, initial_query=initial_query)
-        dlg.exec()
-
-    def _open_ai_settings(self) -> None:
-        """AI 연동 설정 열기 (환경설정의 'AI' 페이지)"""
-        from taskcalendar.ai_assistant import open_ai_settings
-        open_ai_settings(self, self.palette)
-
-    def open_ai_chat(self) -> None:
-        """AI 대화하기 플로팅 DIV 열기"""
-        if self.web_view:
-            self.web_view.page().runJavaScript("if (window.rhwpOpenAiPanel) window.rhwpOpenAiPanel('chat');")
-        elif self._fallback_editor is not None:
-            from taskcalendar.ai_assistant import AIChatDialog
-            dlg = AIChatDialog(parent_editor=self, palette=self.palette)
-            dlg.exec()
-
-    def _handle_ai_preset_from_web(self, preset_name: str) -> None:
-        """웹 에디터에서 선택된 텍스트와 함께 AI 프리셋 요청 수신"""
-        if not self.web_view:
-            self.open_ai_preset(preset_name, "")
-            return
-
-        js_get_sel = """
-        (function() {
-            var sel = '';
-            try {
-                if (typeof window._getWasmSelectionInfo === 'function') {
-                    var info = window._getWasmSelectionInfo();
-                    if (info && info.text) sel = info.text;
-                }
-            } catch(e) {}
-            if (!sel && window._rhwpLastSelectedText) {
-                sel = window._rhwpLastSelectedText;
-            }
-            if (!sel) {
-                try {
-                    var s = window.getSelection();
-                    sel = s ? s.toString() : '';
-                } catch(e) {}
-            }
-            return JSON.stringify(sel || '');
-        })();
-        """
-        def _on_got_sel(res):
-            sel_text = self._parse_js_str(res)
-            self.open_ai_preset(preset_name, sel_text)
-
-        self.web_view.page().runJavaScript(js_get_sel, _on_got_sel)
-
-    def open_ai_analyze(self) -> None:
-        """AI 업무 법령/행정절차 분석 플로팅 DIV 열기"""
-        if self.web_view:
-            self.web_view.page().runJavaScript("if (window.rhwpOpenAiPanel) window.rhwpOpenAiPanel('analyze');")
-        elif self._fallback_editor is not None:
-            from taskcalendar.ai_assistant import AIAnalyzeDialog
-            dlg = AIAnalyzeDialog(parent_editor=self, doc_text=self._fallback_editor.toPlainText(), palette=self.palette)
-            dlg.exec()
-
-    def open_ai_translate(self) -> None:
-        """AI 한글 → 다국어 변환 플로팅 DIV 열기 (선택 영역 자동 캡처)"""
-        self._handle_ai_preset_from_web("translate")
 
     def jump_to_bookmark_text(self, snippet: str) -> None:
         """북마크된 하이라이트 문구를 에디터 본문/표 셀에서 찾아 커서/선택 영역 이동 및 화면 스크롤"""
@@ -826,214 +764,6 @@ class RhwpEditorWidget(QWidget):
             self.web_view.page().runJavaScript(js, callback)
         else:
             self.web_view.page().runJavaScript(js)
-
-    def _handle_ai_request_from_js(self, req_data: Any) -> None:
-        """웹 에디터 플로팅 DIV에서 들어온 AI 요청 비동기 처리"""
-        # runJavaScript 결과는 항상 문자열이므로 JSON 파싱이 필요하다
-        if isinstance(req_data, (bytes, bytearray)):
-            req_data = req_data.decode("utf-8", errors="replace")
-        if isinstance(req_data, str):
-            text = req_data.strip()
-            if not text or text == "null":
-                self._on_ai_error("웹 에디터에서 AI 요청 데이터를 받지 못했습니다. 다시 시도해 주세요.")
-                return
-            try:
-                req_data = json.loads(text)
-            except Exception:
-                self._on_ai_error(f"AI 요청 데이터 파싱에 실패했습니다: {text[:200]}")
-                return
-
-        if not req_data or not isinstance(req_data, dict):
-            self._on_ai_error("AI 요청 데이터가 비어 있습니다.")
-            return
-        prompt = str(req_data.get("prompt", "") or "").strip()
-        mode = str(req_data.get("mode", "chat") or "chat")
-        doc_text = str(req_data.get("docText", "") or "").strip()
-        selected_text = str(req_data.get("selectedText", "") or "").strip()
-        target_lang = str(req_data.get("targetLang", "영어 (English)") or "영어 (English)").strip()
-        translate_tone = str(req_data.get("translateTone", "공문서·행정 안내문 격식체") or "공문서·행정 안내문 격식체").strip()
-
-        if self._ai_worker is not None and self._ai_worker.isRunning():
-            self._ai_worker.stop()
-            self._ai_worker.wait(300)
-
-        from taskcalendar.ai_assistant import AIChatWorker
-
-        korean_rule = (
-            "\n\n[출력 언어 및 서식 필수 규칙]\n"
-            "- 모든 출력 결과물은 100% 한국어(한글)로만 작성해야 합니다.\n"
-            "- 영어, 외국어 번역투, 라틴 알파벳(로마자)의 혼용이나 번역은 엄격히 금지합니다.\n"
-            "- 문장이나 항목 앞에 이모티콘(😊, 🏛️, 📋 등)을 절대로 붙이지 마세요.\n"
-            "- 불필요한 인사말이나 부연 설명 없이 본문 내용만 명료하게 출력하세요."
-        )
-
-        if mode == "translate":
-            bilingual_rule = ""
-            if "병기" in translate_tone:
-                bilingual_rule = (
-                    "- 각 문단 또는 항목마다 [한국어 원문]을 먼저 적고 바로 아랫줄에 [번역문]을 나란히 병기하여 출력하세요.\n"
-                )
-            else:
-                bilingual_rule = (
-                    f"- 불필요한 인사말이나 부연 설명 없이 [{target_lang}] 번역 결과 본문만 즉시 출력하세요.\n"
-                )
-            system_prompt = (
-                "당신은 대한민국 공공기관·지방자치단체 공문서 및 다문화·외국인 민원 행정 안내문 전문 다국어 번역 AI입니다.\n"
-                f"사용자가 제공한 한국어(또는 원문) 행정·업무 텍스트를 [{target_lang}]로 정확하고 품격 있게 번역해 주세요.\n"
-                f"[번역 문체 및 원칙]: {translate_tone}\n"
-                "- 원문의 항목 기호(1., 가., □, ○, -, · 등)와 줄바꿈 구조를 그대로 유지하세요.\n"
-                "- 행정·법률·민원 전문 용어는 해당 언어권의 공식 공공행정 표준 용어로 번역하세요.\n"
-                "- 이모티콘은 절대 넣지 마세요.\n"
-                + bilingual_rule
-            )
-            target = selected_text or doc_text or prompt
-            user_content = f"[번역 대상 언어]: {target_lang}\n[번역 문체]: {translate_tone}\n\n[번역할 원문 내용]:\n{target}"
-            if prompt and (selected_text or doc_text) and prompt != target and not prompt.startswith("선택한 내용을"):
-                user_content += f"\n\n[추가 번역 지시사항]:\n{prompt}"
-        elif mode == "gongmun":
-            system_prompt = (
-                "당신은 대한민국 행정안전부 「행정업무운영 편람」 및 「공문서 작성 규정」을 준수하는 공문서 전문 교정 AI입니다.\n"
-                "[절대 원칙]\n"
-                "1. 사용자가 입력한 내용이 인사말, 구어체, 구호, 메모 등 그 어떤 형태이더라도 절대 사용자와 대화하거나 안부 인사를 건네지 마십시오.\n"
-                "2. 원문의 핵심 의도를 파악하여 행정기관 공문서 본문에 즉시 들어갈 수 있는 완벽한 '행정 표준 개조식 문체'로 변환하여 출력하십시오.\n"
-                "3. 반드시 항목 부호(1., 가., 1) 또는 □, ○, -)를 사용하고, 명사형 또는 개조식 종결어미(~함, ~바람, ~안내함, ~추진 예정)로 문장을 끝맺으십시오.\n"
-                "4. '안녕하세요', '반갑습니다', '좋은 하루 되세요' 같은 일상 대화체는 공문서에서 결코 사용하지 않습니다.\n"
-                "5. 설명이나 코멘트 없이 변환된 공문서 개조식 본문 결과만 단독으로 출력하십시오.\n\n"
-                "[변환 예시]\n"
-                "원문: '안녕 반가워요 ㅋㅋ 오늘도 즐거운 하루 되시랑께'\n"
-                "변환 결과:\n"
-                "□ 인사 및 업무 협조 안내\n"
-                "  ○ 부서 간 원활한 소통 및 상호 협력 체계 구축\n"
-                "  ○ 활기찬 근무 환경 조성을 위한 부서원 격려\n"
-                "  ○ 금일 업무 추진에 만전을 기하여 주시기 바람."
-            ) + korean_rule
-            target = selected_text or prompt
-            user_content = f"[다듬을 원문 내용]:\n{target}"
-            if prompt and prompt != "공문서 표준 개조식 문체(명사형 종결, 항목 부호)로 다듬어 주세요.":
-                user_content += f"\n\n[추가 지시사항]:\n{prompt}"
-        elif mode == "summary":
-            system_prompt = (
-                "당신은 행정 보고서 및 결재 문서 핵심 요약 전문가입니다.\n"
-                "사용자가 제공한 내용을 상급자/기관장 보고에 즉시 활용할 수 있도록 '핵심 3줄 요약'으로 정리해 주세요.\n"
-                "- 1줄: 추진 배경 및 목적\n"
-                "- 2줄: 주요 핵심 내용 및 현황\n"
-                "- 3줄: 향후 계획 및 기대 효과\n"
-                "- 각 줄은 '○ ' 불릿과 함께 명확하고 간결한 개조식 한국어 문장으로 작성하세요.\n"
-                "- 다른 설명이나 인사말 없이 3줄 요약 결과만 바로 출력하세요."
-            ) + korean_rule
-            target = selected_text or prompt
-            user_content = f"[요약할 본문 내용]:\n{target}"
-            if prompt and prompt != "추진 배경, 주요 내용, 향후 계획의 핵심 3줄 요약으로 정리해 주세요.":
-                user_content += f"\n\n[추가 요청사항]:\n{prompt}"
-        elif mode == "law":
-            system_prompt = (
-                "당신은 대한민국 행정 법률 및 감사 실무 전문 자문관입니다.\n"
-                "사용자가 제공한 업무/기안문 내용을 바탕으로 다음 사항을 검토하여 정리해 주세요:\n"
-                "1. [관련 법령 및 조례]: 직접적 근거가 되는 법률·시행령·자치법규\n"
-                "2. [필수 사전 절차]: 결재·시행 전 필수 심의/협의/사전예고 등\n"
-                "3. [실무 유의사항]: 감사 지적 예방 체크포인트\n"
-                "불필요한 인사말 없이 개조식으로 명료하게 제공하세요."
-            ) + korean_rule
-            target = selected_text or prompt
-            user_content = f"[검토할 업무 내용]:\n{target}"
-            if prompt and prompt != "관련 근거 법령, 자치법규 및 필수 사전 행정 절차를 검토해 주세요.":
-                user_content += f"\n\n[추가 요청사항]:\n{prompt}"
-        elif mode == "refine":
-            system_prompt = (
-                "당신은 문화체육관광부 및 국립국어원 표준 행정용어 순화 전문가입니다.\n"
-                "사용자가 제공한 문장에서 어려운 한자어, 무분별한 외래어, 일본식 행정용어, 권위적 표현을 찾아 국민이 이해하기 쉬운 '바른 공공언어'로 순화하여 다시 작성해 주세요.\n"
-                "- 순화된 최종 완성 문장을 최상단에 제공하세요.\n"
-                "- 하단에 [주요 순화 내역]을 간단한 목록으로 첨부하세요 (예: 바우처 → 이용권, 익일 → 다음 날).\n"
-                "- 부가적인 인사말은 생략하세요."
-            ) + korean_rule
-            target = selected_text or prompt
-            user_content = f"[순화할 원문 내용]:\n{target}"
-            if prompt and prompt != "어려운 한자어, 외래어, 권위적 표현을 쉬운 표준 공공언어로 순화해 주세요.":
-                user_content += f"\n\n[추가 요청사항]:\n{prompt}"
-        elif mode == "analyze":
-            system_prompt = (
-                "당신은 대한민국 행정 법률 및 공공기관 실무 감사·행정절차 전문 AI 법률 자문관입니다.\n"
-                "사용자가 작성한 업무 문서 내용에 기반하여 다음 사항을 체계적으로 분석해 주세요:\n"
-                "1. 관련 법령 및 규정 (법률, 시행령, 시행규칙, 행안부 예규·지침 등 명칭 및 핵심 조항)\n"
-                "2. 필수 사전·사후 행정 절차 (결재, 협의, 고시/공고, 위원회 심의, 보고 등)\n"
-                "3. 실무상 유의사항 및 감사 지적 예방 포인트\n"
-                "불필요한 서두나 인사말은 생략하고 체계적인 개조식 보고서 형태로 명확하게 제공하세요."
-            ) + korean_rule
-            target_doc = selected_text if selected_text else doc_text
-            user_content = f"[분석 요청 업무 문서 내용]\n{target_doc}\n\n[추가 요청사항]\n{prompt if prompt else '관련 법령 및 필수 행정 절차를 분석해 주세요.'}"
-        else:
-            system_prompt = (
-                "당신은 대한민국 공공기관 및 지방자치단체 행정 문서 작성 전문 AI 비서입니다.\n"
-                "사용자의 요청에 따라 완성도 높은 공문서, 보고서 서식, 개조식 정리(□, ○, -, *), 기안문 등을 격식 있게 작성해 주세요.\n"
-                "[이미지/일러스트/아이콘/도장/그림 생성 요청 시 절대 규칙]:\n"
-                "사용자가 이미지, 일러스트, 인물(남자, 여자 등), 캐릭터, 아이콘, 마크, 도장, 사과 등의 그림 생성을 요청하는 경우, "
-                "반드시 단독으로 즉시 렌더링 가능한 완전한 SVG XML 코드를 작성하여 ```xml 코드 블록 안에 담아 출력하십시오.\n"
-                "- <?xml ...?> 선언문이나 불필요한 설명/인사말을 넣지 마시고 곧바로 ```xml\\n<svg ...>...</svg>\\n``` 형태로만 출력하세요.\n"
-                "- SVG는 viewBox, xmlns=\"http://www.w3.org/2000/svg\" 속성을 반드시 포함하고, 선명하고 미려하며 완성도 높은 벡터 그래픽으로 디자인하세요.\n"
-                "불필요한 인사말은 생략하고 곧바로 본문 서식 또는 요청된 작성 결과물을 명확하게 제공하세요."
-            ) + korean_rule
-            if selected_text:
-                user_content = f"[참고/대상 텍스트]\n{selected_text}\n\n[요청사항]\n{prompt}"
-            else:
-                user_content = prompt
-
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_content},
-        ]
-
-        self._ai_worker = AIChatWorker(messages=messages, parent=self)
-        self._ai_worker.chunk_received.connect(self._on_ai_chunk)
-        self._ai_worker.finished.connect(self._on_ai_finished)
-        self._ai_worker.error.connect(self._on_ai_error)
-        self._ai_worker.start()
-
-    def _handle_ai_stop(self) -> None:
-        """AI 요청 백그라운드 워커 즉시 중지 (중간에 멈춤)"""
-        if self._ai_worker is not None and self._ai_worker.isRunning():
-            self._ai_worker.stop()
-
-    def _on_ai_chunk(self, chunk: str) -> None:
-        if self.web_view:
-            self.web_view.page().runJavaScript(
-                f"if (window._rhwpAiOnChunk) window._rhwpAiOnChunk({json.dumps(chunk)});"
-            )
-
-    def _on_ai_finished(self, full_text: str) -> None:
-        img_b64 = None
-        try:
-            from taskcalendar.ai_assistant import extract_svg_from_text, render_svg_to_png
-            svg_content = extract_svg_from_text(full_text)
-            if svg_content:
-                logger.info("Found SVG content in AI response (len=%d), rendering to PNG...", len(svg_content))
-                png_path = render_svg_to_png(svg_content)
-                if png_path and os.path.exists(png_path):
-                    import base64
-                    with open(png_path, "rb") as f:
-                        img_b64 = base64.b64encode(f.read()).decode("ascii")
-                    logger.info("Successfully rendered SVG to PNG b64 (len=%d)", len(img_b64))
-                    try:
-                        os.remove(png_path)
-                    except Exception:
-                        pass
-                else:
-                    logger.warning("render_svg_to_png returned None or file missing for SVG")
-            else:
-                logger.debug("No SVG markup detected in AI response")
-        except Exception as e:
-            logger.exception("Error rendering AI SVG to PNG: %s", e)
-
-        if self.web_view:
-            js_call = (
-                f"if (window._rhwpAiOnFinished) window._rhwpAiOnFinished({json.dumps(full_text)}, {json.dumps(img_b64)});"
-            )
-            self.web_view.page().runJavaScript(js_call)
-
-    def _on_ai_error(self, err_msg: str) -> None:
-        if self.web_view:
-            self.web_view.page().runJavaScript(
-                f"if (window._rhwpAiOnError) window._rhwpAiOnError({json.dumps(err_msg)});"
-            )
 
     def insert_text_at_cursor(self, text: str) -> None:
         """현재 에디터 커서 위치에 텍스트 삽입"""
@@ -1226,26 +956,6 @@ class RhwpEditorWidget(QWidget):
         }})();
         """
         self.web_view.page().runJavaScript(js)
-
-    def open_ai_preset(self, preset: str, selected_text: str = "") -> None:
-        """AI 원클릭 프리셋 실행 (웹 에디터 플로팅 DIV 패널 또는 폴백 다이얼로그)"""
-        if self.web_view:
-            json_preset = json.dumps(preset)
-            json_sel = json.dumps(selected_text)
-            self.web_view.page().runJavaScript(
-                f"if (window.rhwpOpenAiPanel) window.rhwpOpenAiPanel({json_preset}, {json_sel});"
-            )
-            return
-
-        from taskcalendar.ai_assistant import AIChatDialog
-
-        dlg = AIChatDialog(
-            parent_editor=self,
-            selected_text=selected_text,
-            preset=preset,
-            palette=self.palette,
-        )
-        dlg.exec()
 
     def _inject_change_hook(self) -> None:
         if not self.web_view:
@@ -1523,111 +1233,9 @@ class RhwpEditorWidget(QWidget):
                                     hlSep.className = 'md-sep';
                                     node.appendChild(hlSep);
 
-                                    // [선택 영역이 있을 때: AI 내용 수정 (마우스 오버 시 4개 프리셋 서브메뉴 표시)]
-                                    node.style.overflow = 'visible';
-
-                                    var aiEditItem = document.createElement('div');
-                                    aiEditItem.className = 'md-item ai-menu-item';
-                                    aiEditItem.style.position = 'relative';
-                                    aiEditItem.innerHTML = '<span class="md-label">AI 내용 수정</span><span class="md-shortcut" style="margin-left:auto; font-size:10px;">▸</span>';
-
-                                    var subMenu = document.createElement('div');
-                                    subMenu.className = 'context-menu ai-submenu';
-                                    subMenu.style.cssText = 'display:none; position:absolute; left:100%; top:-4px; min-width:170px; z-index:10001;';
-
-                                    var presets = [
-                                        { label: '공문서 개조식 다듬기', preset: 'gongmun' },
-                                        { label: '3줄 핵심 요약', preset: 'summary' },
-                                        { label: '관련 법령·규정 검토', preset: 'law' },
-                                        { label: '쉬운 공공언어로 순화', preset: 'refine' }
-                                    ];
-
-                                    presets.forEach(function(item) {
-                                        var pItem = document.createElement('div');
-                                        pItem.className = 'md-item ai-menu-item';
-                                        pItem.innerHTML = '<span class="md-label">' + item.label + '</span>';
-                                        pItem.addEventListener('click', function(ev) {
-                                            ev.stopPropagation();
-                                            ev.preventDefault();
-                                            if (node && node.parentNode) node.parentNode.removeChild(node);
-                                            var curSel = (window._rhwpLastSelectedText || '').trim();
-                                            if (window.rhwpOpenAiPanel) {
-                                                window.rhwpOpenAiPanel(item.preset, curSel);
-                                            } else {
-                                                document.title = 'rhwp_ai:preset:' + item.preset + ':' + Date.now();
-                                            }
-                                        });
-                                        subMenu.appendChild(pItem);
-                                    });
-
-                                    aiEditItem.appendChild(subMenu);
-
-                                    var hideSubTimer = null;
-                                    aiEditItem.addEventListener('mouseenter', function() {
-                                        if (hideSubTimer) {
-                                            clearTimeout(hideSubTimer);
-                                            hideSubTimer = null;
-                                        }
-                                        subMenu.style.display = 'block';
-                                        subMenu.style.left = '100%';
-                                        subMenu.style.right = 'auto';
-                                        subMenu.style.top = '-4px';
-                                        var subRect = subMenu.getBoundingClientRect();
-                                        if (subRect.right > window.innerWidth) {
-                                            subMenu.style.left = 'auto';
-                                            subMenu.style.right = '100%';
-                                        }
-                                        if (subRect.bottom > window.innerHeight) {
-                                            var shiftY = subRect.bottom - window.innerHeight + 8;
-                                            subMenu.style.top = (-4 - shiftY) + 'px';
-                                        }
-                                    });
-                                    aiEditItem.addEventListener('mouseleave', function() {
-                                        hideSubTimer = setTimeout(function() {
-                                            subMenu.style.display = 'none';
-                                        }, 120);
-                                    });
-
-                                    node.appendChild(aiEditItem);
-
-                                    // [선택 영역이 있을 때: AI 번역하기 (연결된 AI 사용)]
-                                    var transItem = document.createElement('div');
-                                    transItem.className = 'md-item ai-menu-item';
-                                    transItem.innerHTML = '<span class="md-label">AI 번역하기</span><span class="md-shortcut" style="margin-left:auto; font-size:10px;">번역</span>';
-                                    transItem.addEventListener('click', function(ev) {
-                                        ev.stopPropagation();
-                                        ev.preventDefault();
-                                        captureCurrentSelection();
-                                        if (node && node.parentNode) node.parentNode.removeChild(node);
-                                        var curSel = (window._rhwpLastSelectedText || '').trim();
-                                        if (window.rhwpOpenAiPanel) {
-                                            window.rhwpOpenAiPanel('translate', curSel);
-                                        } else {
-                                            document.title = 'rhwp_ai:translate:' + Date.now();
-                                        }
-                                    });
-                                    node.appendChild(transItem);
                                 }
 
-                                // [공통: AI 도우미 (대화하기)]
-                                var chatItem = document.createElement('div');
-                                chatItem.className = 'md-item ai-menu-item';
-                                chatItem.innerHTML = '<span class="md-label">AI 도우미 (대화하기)</span><span class="md-shortcut" style="margin-left:auto; font-size:10px;">AI</span>';
-                                chatItem.addEventListener('click', function(ev) {
-                                    ev.stopPropagation();
-                                    ev.preventDefault();
-                                    captureCurrentSelection();
-                                    if (node && node.parentNode) node.parentNode.removeChild(node);
-                                    var curSel = (window._rhwpLastSelectedText || '').trim();
-                                    if (window.rhwpOpenAiPanel) {
-                                        window.rhwpOpenAiPanel('chat', curSel);
-                                    } else {
-                                        document.title = 'rhwp_ai:chat:' + Date.now();
-                                    }
-                                });
-                                node.appendChild(chatItem);
-
-                                // [공통: 개인정보 점검 및 국가법령정보센터 법령 찾기]
+                                // [공통: 개인정보 점검]
                                 var lawSep = document.createElement('div');
                                 lawSep.className = 'md-sep';
                                 node.appendChild(lawSep);
@@ -1642,19 +1250,6 @@ class RhwpEditorWidget(QWidget):
                                     document.title = 'rhwp_pii:check:' + Date.now();
                                 });
                                 node.appendChild(piiItem);
-
-                                var lawItem = document.createElement('div');
-                                lawItem.className = 'md-item ai-menu-item';
-                                lawItem.innerHTML = '<span class="md-label">법령 찾기 (국가법령센터)</span><span class="md-shortcut" style="margin-left:auto; font-size:10px;">law.go.kr</span>';
-                                lawItem.addEventListener('click', function(ev) {
-                                    ev.stopPropagation();
-                                    ev.preventDefault();
-                                    captureCurrentSelection();
-                                    if (node && node.parentNode) node.parentNode.removeChild(node);
-                                    window._rhwpLawQuery = (window._rhwpLastSelectedText || '').trim();
-                                    document.title = 'rhwp_ai:law:' + Date.now();
-                                });
-                                node.appendChild(lawItem);
 
                                 // [공통: 문서 전체를 통 이미지로 복사 (클립보드)]
                                 var copyImageSep = document.createElement('div');
@@ -1687,860 +1282,7 @@ class RhwpEditorWidget(QWidget):
         })();
         """
         self.web_view.page().runJavaScript(js)
-        self._inject_ai_floating_panel()
-
-    def _inject_ai_floating_panel(self) -> None:
-        """에디터 웹 뷰 내부에 플로팅 DIV 패널(대화하기/분석하기/다국어변환/프리셋, 요청/중지 토글) 주입"""
-        if not self.web_view:
-            return
-        sparkle_json = json.dumps(_AI_SPARKLE_DATA_URL)
-        panel_js = f"window._rhwpAiSparkleIcon = {sparkle_json};\n" + """
-        (function() {
-            if (window._hasAiPanelInjected) return;
-            window._hasAiPanelInjected = true;
-
-            var sparkleImgHtml = '<img src="' + (window._rhwpAiSparkleIcon || '') + '" style="width:14px; height:14px; vertical-align:-2px; display:inline-block;" />';
-
-            var panel = document.createElement('div');
-            panel.id = 'rhwp-ai-panel';
-            panel.innerHTML = [
-                '<div id="rhwp-ai-header">',
-                '  <div class="rhwp-ai-title-wrap">',
-                '    <span id="rhwp-ai-icon">' + sparkleImgHtml + '</span>',
-                '    <span id="rhwp-ai-title" style="margin-left:4px;">AI 업무 도우미</span>',
-                '  </div>',
-                '  <div class="rhwp-ai-header-btns">',
-                '    <button type="button" id="rhwp-ai-btn-settings" title="AI 연동 설정">AI 설정</button>',
-                '    <button type="button" id="rhwp-ai-btn-close" title="닫기 (Esc)">✕</button>',
-                '  </div>',
-                '</div>',
-                '<div id="rhwp-ai-body">',
-                '  <div id="rhwp-ai-translate-bar" style="display:none;">',
-                '    <div class="rhwp-ai-trans-row">',
-                '      <label class="rhwp-ai-trans-lbl">변환 언어</label>',
-                '      <select id="rhwp-ai-lang-select">',
-                '        <option value="영어 (English)">🇺🇸 영어 (English)</option>',
-                '        <option value="중국어 간체 (简体中文)">🇨🇳 중국어 간체 (简体中文)</option>',
-                '        <option value="일본어 (日本語)">🇯🇵 일본어 (日本語)</option>',
-                '        <option value="베트남어 (Tiếng Việt)">🇻🇳 베트남어 (Tiếng Việt)</option>',
-                '        <option value="우즈베크어 (Oʻzbekcha)">🇺🇿 우즈베크어 (Oʻzbekcha)</option>',
-                '        <option value="러시아어 (Русский)">🇷🇺 러시아어 (Русский)</option>',
-                '        <option value="태국어 (ภาษาไทย)">🇹🇭 태국어 (ภาษาไทย)</option>',
-                '        <option value="필리핀어 (Tagalog)">🇵🇭 필리핀어 (Tagalog)</option>',
-                '        <option value="몽골어 (Монгол)">🇲🇳 몽골어 (Монгол)</option>',
-                '        <option value="스페인어 (Español)">🇪🇸 스페인어 (Español)</option>',
-                '        <option value="한국어 (다국어 → 한글)">🇰🇷 한국어 (다국어 → 한글 번역)</option>',
-                '      </select>',
-                '    </div>',
-                '    <div class="rhwp-ai-trans-row">',
-                '      <label class="rhwp-ai-trans-lbl">번역 스타일</label>',
-                '      <select id="rhwp-ai-tone-select">',
-                '        <option value="공문서·행정 안내문 격식체">공문서·행정 안내문 표준 격식체</option>',
-                '        <option value="민원인 친절 안내체 (쉬운 표현)">외국인 주민·민원인 친절 안내체 (쉬운 표현)</option>',
-                '        <option value="한글 원문 + 외국어 병기">한글 원문 + 외국어 나란히 병기 (2개 국어)</option>',
-                '      </select>',
-                '    </div>',
-                '    <div class="rhwp-ai-trans-notice">💡 연결된 AI 엔진으로 다국어 번역을 수행합니다.</div>',
-                '  </div>',
-                '  <div id="rhwp-ai-selected-wrap">',
-                '    <div class="rhwp-ai-section-title">',
-                '      <span>선택한 본문 문구</span>',
-                '      <span id="rhwp-ai-selected-count"></span>',
-                '    </div>',
-                '    <div id="rhwp-ai-selected-text"></div>',
-                '  </div>',
-                '  <div class="rhwp-ai-input-wrap">',
-                '    <div class="rhwp-ai-section-title" id="rhwp-ai-input-title">요청사항</div>',
-                '    <textarea id="rhwp-ai-input" rows="2" placeholder="요청할 내용이나 작성할 서식을 입력하세요... (Enter로 요청, Shift+Enter는 줄바꿈)"></textarea>',
-                '  </div>',
-                '  <div class="rhwp-ai-action-row">',
-                '    <div id="rhwp-ai-progress" style="display:none;"><div class="rhwp-ai-bar"></div></div>',
-                '    <div class="rhwp-ai-action-spacer"></div>',
-                '    <button type="button" id="rhwp-ai-btn-send">요청하기</button>',
-                '  </div>',
-                '  <div class="rhwp-ai-response-wrap">',
-                '    <div class="rhwp-ai-section-title">변환 결과</div>',
-                '    <div id="rhwp-ai-response"><span class="rhwp-ai-placeholder" style="color:#94A3B8; pointer-events:none; user-select:none;">AI 변환 결과가 여기에 표시됩니다.</span></div>',
-                '  </div>',
-                '</div>',
-                '<div id="rhwp-ai-footer">',
-                '  <button type="button" id="rhwp-ai-btn-replace" style="display:none;" disabled>선택 영역 교체</button>',
-                '  <button type="button" id="rhwp-ai-btn-insert" disabled>커서 위치에 삽입</button>',
-                '  <button type="button" id="rhwp-ai-btn-copy">복사하기</button>',
-                '  <div style="flex:1;"></div>',
-                '  <button type="button" id="rhwp-ai-btn-cancel">닫기</button>',
-                '</div>'
-            ].join('');
-
-            var style = document.createElement('style');
-            style.textContent = [
-                '#rhwp-ai-panel {',
-                '  position: fixed;',
-                '  top: 48px;',
-                '  right: 20px;',
-                '  width: 430px;',
-                '  height: 510px;',
-                '  max-width: calc(100vw - 30px);',
-                '  max-height: calc(100vh - 50px);',
-                '  background: #FFFFFF;',
-                '  border: 1px solid #CBD5E1;',
-                '  border-radius: 10px;',
-                '  box-shadow: 0 14px 34px rgba(15, 23, 42, 0.20), 0 2px 8px rgba(15, 23, 42, 0.08);',
-                '  z-index: 999999;',
-                '  display: none;',
-                '  flex-direction: column;',
-                '  overflow: hidden;',
-                '  font-family: Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Malgun Gothic", sans-serif;',
-                '  color: #1E293B;',
-                '  box-sizing: border-box;',
-                '}',
-                '#rhwp-ai-translate-bar {',
-                '  background: #F0F9FF;',
-                '  border: 1px solid #BAE6FD;',
-                '  border-radius: 6px;',
-                '  padding: 7px 9px;',
-                '  display: flex;',
-                '  flex-direction: column;',
-                '  gap: 5px;',
-                '}',
-                '.rhwp-ai-trans-row {',
-                '  display: flex;',
-                '  align-items: center;',
-                '  gap: 8px;',
-                '}',
-                '.rhwp-ai-trans-lbl {',
-                '  font-size: 11px;',
-                '  font-weight: 700;',
-                '  color: #0369A1;',
-                '  min-width: 60px;',
-                '}',
-                '#rhwp-ai-lang-select, #rhwp-ai-tone-select {',
-                '  flex: 1;',
-                '  padding: 3px 6px;',
-                '  font-size: 11.5px;',
-                '  border: 1px solid #7DD3FC;',
-                '  border-radius: 4px;',
-                '  background: #FFFFFF;',
-                '  color: #0F172A;',
-                '  outline: none;',
-                '}',
-                '.rhwp-ai-trans-notice {',
-                '  font-size: 10px;',
-                '  color: #0284C7;',
-                '  line-height: 1.35;',
-                '}',
-                '#rhwp-ai-header {',
-                '  background: #F8FAFC;',
-                '  border-bottom: 1px solid #E2E8F0;',
-                '  padding: 8px 12px;',
-                '  display: flex;',
-                '  align-items: center;',
-                '  justify-content: space-between;',
-                '  cursor: move;',
-                '  user-select: none;',
-                '}',
-                '.rhwp-ai-title-wrap {',
-                '  display: flex;',
-                '  align-items: center;',
-                '  font-size: 12.5px;',
-                '  font-weight: 700;',
-                '  color: #0F172A;',
-                '}',
-                '.rhwp-ai-header-btns {',
-                '  display: flex;',
-                '  align-items: center;',
-                '  gap: 5px;',
-                '}',
-                '#rhwp-ai-btn-settings {',
-                '  background: #FFFFFF;',
-                '  border: 1px solid #CBD5E1;',
-                '  border-radius: 4px;',
-                '  padding: 2px 7px;',
-                '  font-size: 10.5px;',
-                '  color: #64748B;',
-                '  cursor: pointer;',
-                '}',
-                '#rhwp-ai-btn-settings:hover {',
-                '  background: #F1F5F9;',
-                '  color: #1E293B;',
-                '}',
-                '#rhwp-ai-btn-close {',
-                '  background: transparent;',
-                '  border: none;',
-                '  font-size: 13px;',
-                '  font-weight: bold;',
-                '  color: #94A3B8;',
-                '  cursor: pointer;',
-                '  padding: 1px 5px;',
-                '  border-radius: 4px;',
-                '}',
-                '#rhwp-ai-btn-close:hover {',
-                '  background: #FEE2E2;',
-                '  color: #EF4444;',
-                '}',
-                '#rhwp-ai-body {',
-                '  padding: 9px 12px;',
-                '  display: flex;',
-                '  flex-direction: column;',
-                '  flex: 1;',
-                '  min-height: 0;',
-                '  gap: 6px;',
-                '  background: #FFFFFF;',
-                '}',
-                '#rhwp-ai-selected-wrap {',
-                '  display: none;',
-                '  flex-direction: column;',
-                '  gap: 3px;',
-                '}',
-                '.rhwp-ai-section-title {',
-                '  display: flex;',
-                '  justify-content: space-between;',
-                '  align-items: center;',
-                '  font-size: 10.5px;',
-                '  font-weight: 700;',
-                '  color: #475569;',
-                '}',
-                '#rhwp-ai-selected-count {',
-                '  font-size: 10.5px;',
-                '  color: #64748B;',
-                '  font-weight: normal;',
-                '}',
-                '#rhwp-ai-selected-text {',
-                '  max-height: 52px;',
-                '  overflow-y: auto;',
-                '  color: #1E293B;',
-                '  font-size: 11px;',
-                '  line-height: 1.45;',
-                '  white-space: pre-wrap;',
-                '  word-break: break-word;',
-                '  user-select: text;',
-                '  background: #F1F5F9;',
-                '  border: 1px solid #CBD5E1;',
-                '  border-radius: 5px;',
-                '  padding: 4px 8px;',
-                '}',
-                '.rhwp-ai-input-wrap {',
-                '  display: flex;',
-                '  flex-direction: column;',
-                '  gap: 3px;',
-                '}',
-                '#rhwp-ai-input {',
-                '  width: 100%;',
-                '  box-sizing: border-box;',
-                '  height: 44px;',
-                '  padding: 6px 8px;',
-                '  border: 1px solid #CBD5E1;',
-                '  border-radius: 5px;',
-                '  font-size: 11.5px;',
-                '  font-family: inherit;',
-                '  line-height: 1.45;',
-                '  resize: none;',
-                '  outline: none;',
-                '  color: #0F172A;',
-                '  background: #FFFFFF;',
-                '}',
-                '#rhwp-ai-input:focus {',
-                '  border-color: #2563EB;',
-                '  box-shadow: 0 0 0 2px rgba(37,99,235,0.12);',
-                '}',
-                '.rhwp-ai-action-row {',
-                '  display: flex;',
-                '  align-items: center;',
-                '  gap: 6px;',
-                '  min-height: 24px;',
-                '}',
-                '#rhwp-ai-progress {',
-                '  flex: 1;',
-                '  height: 3px;',
-                '  background: #E2E8F0;',
-                '  border-radius: 2px;',
-                '  overflow: hidden;',
-                '  position: relative;',
-                '}',
-                '.rhwp-ai-bar {',
-                '  width: 40%;',
-                '  height: 100%;',
-                '  background: #2563EB;',
-                '  position: absolute;',
-                '  animation: rhwpAiProgress 1.2s infinite ease-in-out;',
-                '}',
-                '@keyframes rhwpAiProgress {',
-                '  0% { left: -40%; width: 40%; }',
-                '  50% { width: 60%; }',
-                '  100% { left: 100%; width: 40%; }',
-                '}',
-                '.rhwp-ai-action-spacer {',
-                '  flex: 1;',
-                '}',
-                '#rhwp-ai-btn-send {',
-                '  background: #2563EB;',
-                '  color: #FFFFFF;',
-                '  font-weight: 600;',
-                '  font-size: 11.5px;',
-                '  padding: 4px 14px;',
-                '  border: none;',
-                '  border-radius: 5px;',
-                '  cursor: pointer;',
-                '  transition: background 0.15s;',
-                '}',
-                '#rhwp-ai-btn-send:hover {',
-                '  opacity: 0.92;',
-                '}',
-                '#rhwp-ai-btn-send.is-stop {',
-                '  background: #DC2626 !important;',
-                '  color: #FFFFFF !important;',
-                '}',
-                '.rhwp-ai-response-wrap {',
-                '  flex: 1;',
-                '  min-height: 0;',
-                '  display: flex;',
-                '  flex-direction: column;',
-                '  gap: 3px;',
-                '}',
-                '#rhwp-ai-response {',
-                '  flex: 1;',
-                '  padding: 8px 10px;',
-                '  overflow-y: auto;',
-                '  font-size: 12px;',
-                '  line-height: 1.55;',
-                '  color: #1E293B;',
-                '  white-space: pre-wrap;',
-                '  word-break: break-word;',
-                '  outline: none;',
-                '  user-select: text;',
-                '  border: 1px solid #E2E8F0;',
-                '  border-radius: 5px;',
-                '  background: #F8FAFC;',
-                '}',
-                '#rhwp-ai-footer {',
-                '  background: #F8FAFC;',
-                '  border-top: 1px solid #E2E8F0;',
-                '  padding: 7px 12px;',
-                '  display: flex;',
-                '  align-items: center;',
-                '  gap: 6px;',
-                '}',
-                '#rhwp-ai-btn-replace {',
-                '  background: #2563EB;',
-                '  color: #FFFFFF;',
-                '  font-weight: 600;',
-                '  font-size: 11.5px;',
-                '  padding: 5px 12px;',
-                '  border: none;',
-                '  border-radius: 5px;',
-                '  cursor: pointer;',
-                '  transition: background 0.15s;',
-                '}',
-                '#rhwp-ai-btn-replace:hover {',
-                '  background: #1D4ED8;',
-                '}',
-                '#rhwp-ai-btn-replace:disabled {',
-                '  background: #E2E8F0;',
-                '  color: #94A3B8;',
-                '  cursor: not-allowed;',
-                '}',
-                '#rhwp-ai-btn-insert {',
-                '  background: #F1F5F9;',
-                '  color: #334155;',
-                '  border: 1px solid #CBD5E1;',
-                '  font-weight: 500;',
-                '  font-size: 11.5px;',
-                '  padding: 5px 12px;',
-                '  border-radius: 5px;',
-                '  cursor: pointer;',
-                '}',
-                '#rhwp-ai-btn-insert:disabled {',
-                '  background: #F8FAFC;',
-                '  color: #CBD5E1;',
-                '  border-color: #E2E8F0;',
-                '  cursor: not-allowed;',
-                '}',
-                '#rhwp-ai-btn-copy, #rhwp-ai-btn-cancel {',
-                '  background: #FFFFFF;',
-                '  border: 1px solid #CBD5E1;',
-                '  border-radius: 5px;',
-                '  padding: 5px 10px;',
-                '  font-size: 11.5px;',
-                '  color: #334155;',
-                '  cursor: pointer;',
-                '}',
-                '#rhwp-ai-btn-copy:hover, #rhwp-ai-btn-cancel:hover {',
-                '  background: #F1F5F9;',
-                '}'
-            ].join('\\n');
-
-            document.head.appendChild(style);
-            document.body.appendChild(panel);
-
-            var isGenerating = false;
-            var currentMode = 'chat';
-            var currentSelectedText = '';
-            var currentSelectionRange = null;
-            var fullResponse = '';
-
-            // 드래그 이동
-            var header = document.getElementById('rhwp-ai-header');
-            var isDragging = false, startX = 0, startY = 0, startLeft = 0, startTop = 0;
-            header.addEventListener('mousedown', function(e) {
-                if (e.target.closest('button')) return;
-                isDragging = true;
-                var rect = panel.getBoundingClientRect();
-                startX = e.clientX;
-                startY = e.clientY;
-                startLeft = rect.left;
-                startTop = rect.top;
-                panel.style.right = 'auto';
-                panel.style.left = startLeft + 'px';
-                panel.style.top = startTop + 'px';
-                e.preventDefault();
-            });
-            document.addEventListener('mousemove', function(e) {
-                if (!isDragging) return;
-                var dx = e.clientX - startX;
-                var dy = e.clientY - startY;
-                var newL = Math.max(8, Math.min(window.innerWidth - panel.offsetWidth - 8, startLeft + dx));
-                var newT = Math.max(8, Math.min(window.innerHeight - panel.offsetHeight - 8, startTop + dy));
-                panel.style.left = newL + 'px';
-                panel.style.top = newT + 'px';
-            });
-            document.addEventListener('mouseup', function() {
-                isDragging = false;
-            });
-
-            window.rhwpOpenAiPanel = function(mode, selectedText) {
-                currentMode = mode || 'chat';
-                var cleanSelected = typeof filterSelectionText === 'function' ? filterSelectionText(selectedText) : (selectedText || '').trim();
-                currentSelectedText = cleanSelected;
-                currentSelectionRange = cleanSelected ? (window._rhwpLastSelectionRange || null) : null;
-
-                var titleEl = document.getElementById('rhwp-ai-title');
-                var inputEl = document.getElementById('rhwp-ai-input');
-                var inputTitleEl = document.getElementById('rhwp-ai-input-title');
-                var respEl = document.getElementById('rhwp-ai-response');
-                var btnSend = document.getElementById('rhwp-ai-btn-send');
-                var btnInsert = document.getElementById('rhwp-ai-btn-insert');
-                var btnReplace = document.getElementById('rhwp-ai-btn-replace');
-                var selWrap = document.getElementById('rhwp-ai-selected-wrap');
-                var selTextEl = document.getElementById('rhwp-ai-selected-text');
-                var selCountEl = document.getElementById('rhwp-ai-selected-count');
-                var transBar = document.getElementById('rhwp-ai-translate-bar');
-
-                panel.style.display = 'flex';
-                if (transBar) {
-                    transBar.style.display = (currentMode === 'translate') ? 'flex' : 'none';
-                }
-
-                if (currentSelectedText) {
-                    selWrap.style.display = 'flex';
-                    selTextEl.textContent = currentSelectedText;
-                    selCountEl.textContent = '(' + currentSelectedText.length + '자)';
-                    btnReplace.style.display = 'inline-block';
-                    btnReplace.disabled = true;
-                    if (inputTitleEl) inputTitleEl.textContent = (currentMode === 'translate') ? '추가 번역 지시사항 (선택)' : '추가 요청사항';
-                } else {
-                    selWrap.style.display = 'none';
-                    selTextEl.textContent = '';
-                    btnReplace.style.display = 'none';
-                    if (inputTitleEl) inputTitleEl.textContent = (currentMode === 'translate') ? '추가 번역 지시사항 (선택)' : '요청사항';
-                }
-
-                respEl.innerHTML = '<span class="rhwp-ai-placeholder" style="color:#94A3B8; pointer-events:none; user-select:none;">AI 변환 결과가 여기에 표시됩니다.</span>';
-                fullResponse = '';
-                btnInsert.disabled = true;
-
-                if (currentMode === 'translate') {
-                    titleEl.textContent = 'AI 번역하기';
-                    inputEl.placeholder = currentSelectedText
-                        ? '선택한 본문 문구를 번역합니다. (고유명사 표기 등 추가 요청사항이 있으면 입력하세요)'
-                        : '현재 선택된 문서 본문을 번역합니다. (고유명사 표기 등 추가 요청사항이 있으면 입력하세요)';
-                    inputEl.value = '';
-                    btnSend.textContent = '번역하기';
-                    inputEl.focus();
-                } else if (currentMode === 'gongmun') {
-                    btnSend.textContent = '요청하기';
-                    titleEl.textContent = '공문서 개조식 다듬기';
-                    inputEl.placeholder = '추가 지시사항이 있다면 입력하세요... (기본: 행안부 표준 개조식 문체 변환)';
-                    inputEl.value = '공문서 표준 개조식 문체(명사형 종결, 항목 부호)로 다듬어 주세요.';
-                    if (currentSelectedText) setTimeout(function() { doSendRequest(); }, 100);
-                } else if (currentMode === 'summary') {
-                    btnSend.textContent = '요청하기';
-                    titleEl.textContent = '3줄 핵심 요약';
-                    inputEl.placeholder = '추가 지시사항이 있다면 입력하세요... (기본: 배경/현황/계획 3줄 요약)';
-                    inputEl.value = '추진 배경, 주요 내용, 향후 계획의 핵심 3줄 요약으로 정리해 주세요.';
-                    if (currentSelectedText) setTimeout(function() { doSendRequest(); }, 100);
-                } else if (currentMode === 'law') {
-                    btnSend.textContent = '요청하기';
-                    titleEl.textContent = '관련 법령·규정 검토';
-                    inputEl.placeholder = '추가 지시사항이 있다면 입력하세요... (기본: 근거 법령 및 행정 절차 검토)';
-                    inputEl.value = '관련 근거 법령, 자치법규 및 필수 사전 행정 절차를 검토해 주세요.';
-                    if (currentSelectedText) setTimeout(function() { doSendRequest(); }, 100);
-                } else if (currentMode === 'refine') {
-                    btnSend.textContent = '요청하기';
-                    titleEl.textContent = '쉬운 공공언어로 순화';
-                    inputEl.placeholder = '추가 지시사항이 있다면 입력하세요... (기본: 바른 공공언어 순화)';
-                    inputEl.value = '어려운 한자어, 외래어, 권위적 표현을 쉬운 표준 공공언어로 순화해 주세요.';
-                    if (currentSelectedText) setTimeout(function() { doSendRequest(); }, 100);
-                } else if (currentMode === 'analyze') {
-                    btnSend.textContent = '요청하기';
-                    titleEl.textContent = '업무 법령/행정절차 분석';
-                    inputEl.placeholder = '추가 지시사항이 있다면 입력하세요... (기본: 문서 법령·절차 종합 분석)';
-                    inputEl.value = '현재 작성 중인 업무 문서의 관련 법령, 행정 절차, 필수 준수사항을 종합 분석해 주세요.';
-                    setTimeout(function() { doSendRequest(); }, 100);
-                } else {
-                    btnSend.textContent = '요청하기';
-                    titleEl.textContent = 'AI 업무 도우미 (대화하기)';
-                    inputEl.placeholder = '요청할 작업이나 작성할 서식을 입력하세요... (예: 출장보고서 양식 만들어줘 등)';
-                    if (!isGenerating) inputEl.value = '';
-                    inputEl.focus();
-                }
-            };
-
-            function closePanel() {
-                if (isGenerating) {
-                    doStopRequest();
-                }
-                panel.style.display = 'none';
-            }
-            document.getElementById('rhwp-ai-btn-close').addEventListener('click', closePanel);
-            document.getElementById('rhwp-ai-btn-cancel').addEventListener('click', closePanel);
-
-            document.getElementById('rhwp-ai-btn-settings').addEventListener('click', function() {
-                document.title = 'rhwp_ai:settings:' + Date.now();
-            });
-
-            var btnSend = document.getElementById('rhwp-ai-btn-send');
-            btnSend.addEventListener('click', function() {
-                if (isGenerating) {
-                    doStopRequest();
-                } else {
-                    doSendRequest();
-                }
-            });
-
-            document.getElementById('rhwp-ai-input').addEventListener('keydown', function(e) {
-                if (e.key === 'Enter') {
-                    if (e.shiftKey) {
-                        // Shift+Enter는 다음 줄로 줄바꿈 허용
-                        return;
-                    }
-                    e.preventDefault();
-                    if (!isGenerating) {
-                        setTimeout(function() {
-                            doSendRequest();
-                        }, 0);
-                    }
-                }
-                if (e.key === 'Escape') {
-                    closePanel();
-                }
-            });
-
-            function doSendRequest() {
-                var inputEl = document.getElementById('rhwp-ai-input');
-                var prompt = inputEl.value.trim();
-                if (!prompt && currentMode !== 'analyze' && currentMode !== 'translate' && !currentSelectedText) {
-                    alert('요청하실 내용을 입력해 주세요.');
-                    inputEl.focus();
-                    return;
-                }
-
-                var docText = '';
-                try {
-                    var doc = window.rhwpStudio && window.rhwpStudio.plugins && window.rhwpStudio.plugins.deps && window.rhwpStudio.plugins.deps.wasm && window.rhwpStudio.plugins.deps.wasm.doc;
-                    if (doc && doc.getTextFileText) {
-                        var raw = doc.getTextFileText();
-                        try { docText = JSON.parse(raw); } catch(e) { docText = raw; }
-                    }
-                } catch(e) {}
-
-                var langEl = document.getElementById('rhwp-ai-lang-select');
-                var toneEl = document.getElementById('rhwp-ai-tone-select');
-                var targetLang = langEl ? langEl.value : '영어 (English)';
-                var translateTone = toneEl ? toneEl.value : '공문서·행정 안내문 격식체';
-
-                isGenerating = true;
-                btnSend.textContent = '⏹ 중지';
-                btnSend.classList.add('is-stop');
-                document.getElementById('rhwp-ai-progress').style.display = 'block';
-                document.getElementById('rhwp-ai-btn-insert').disabled = true;
-                document.getElementById('rhwp-ai-btn-replace').disabled = true;
-
-                var respEl = document.getElementById('rhwp-ai-response');
-                respEl.textContent = '';
-                fullResponse = '';
-
-                window._rhwpAiPendingReq = {
-                    prompt: prompt,
-                    mode: currentMode,
-                    selectedText: currentSelectedText,
-                    docText: docText,
-                    targetLang: targetLang,
-                    translateTone: translateTone
-                };
-                document.title = 'rhwp_ai:req:' + Date.now();
-            }
-
-            function doStopRequest() {
-                isGenerating = false;
-                btnSend.textContent = (currentMode === 'translate') ? '번역하기' : '요청하기';
-                btnSend.classList.remove('is-stop');
-                document.getElementById('rhwp-ai-progress').style.display = 'none';
-                if (fullResponse.trim()) {
-                    document.getElementById('rhwp-ai-btn-insert').disabled = false;
-                    if (currentSelectedText) {
-                        document.getElementById('rhwp-ai-btn-replace').disabled = false;
-                    }
-                }
-                document.title = 'rhwp_ai:stop:' + Date.now();
-            }
-
-            window._rhwpAiGetPendingRequest = function() {
-                var req = window._rhwpAiPendingReq || null;
-                window._rhwpAiPendingReq = null;
-                return req;
-            };
-
-            window._rhwpAiOnChunk = function(chunk) {
-                if (!isGenerating) return;
-                fullResponse += chunk;
-                var respEl = document.getElementById('rhwp-ai-response');
-                respEl.textContent = fullResponse;
-                respEl.scrollTop = respEl.scrollHeight;
-            };
-
-            var generatedImageB64 = null;
-
-            function extractSvgFromJs(raw) {
-                if (!raw) return null;
-                // 1. 완전한 <svg> ... </svg> 태그 검색
-                var m = raw.match(/<svg[\\s\\S]*?<\\/svg>/i);
-                if (m) return m[0].trim();
-
-                // 2. 코드 블록 또는 본문 내에서 <svg 로 시작하는 영역 검색 (<?xml 뒤에 있어도 추출)
-                var mCode = raw.match(/<svg[\\s\\S]*?(?:<\\/svg>|(?=```)|$)/i);
-                if (mCode) {
-                    var s = mCode[0].trim();
-                    if (!/<\\/svg>\\s*$/i.test(s)) {
-                        s = s.replace(/<[^>]*$/, '').trim();
-                        s += '\\n</svg>';
-                    }
-                    return s;
-                }
-                return null;
-            }
-
-            function renderSvgInBrowser(svgStr, callback) {
-                try {
-                    var blob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
-                    var url = URL.createObjectURL(blob);
-                    var img = new Image();
-                    img.onload = function() {
-                        try {
-                            var canvas = document.createElement('canvas');
-                            var w = img.naturalWidth || 400;
-                            var h = img.naturalHeight || 400;
-                            var maxD = 450;
-                            var scale = Math.min(maxD / Math.max(w, 1), maxD / Math.max(h, 1), 2.0);
-                            canvas.width = Math.max(32, Math.round(w * scale));
-                            canvas.height = Math.max(32, Math.round(h * scale));
-                            var ctx = canvas.getContext('2d');
-                            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-                            URL.revokeObjectURL(url);
-                            var dataUrl = canvas.toDataURL('image/png');
-                            var b64 = dataUrl.split(',')[1] || '';
-                            callback(b64);
-                        } catch(e) {
-                            URL.revokeObjectURL(url);
-                            callback(null);
-                        }
-                    };
-                    img.onerror = function() {
-                        URL.revokeObjectURL(url);
-                        callback(null);
-                    };
-                    img.src = url;
-                } catch(e) {
-                    callback(null);
-                }
-            }
-
-            window._rhwpAiOnFinished = function(text, imgB64) {
-                isGenerating = false;
-                btnSend.textContent = (currentMode === 'translate') ? '번역하기' : '요청하기';
-                btnSend.classList.remove('is-stop');
-                document.getElementById('rhwp-ai-progress').style.display = 'none';
-                fullResponse = text;
-                generatedImageB64 = imgB64 || null;
-
-                function applyResult(finalImgB64) {
-                    generatedImageB64 = finalImgB64;
-                    var respEl = document.getElementById('rhwp-ai-response');
-                    var btnInsert = document.getElementById('rhwp-ai-btn-insert');
-
-                    if (generatedImageB64) {
-                        respEl.innerHTML = '<div style="display:flex; flex-direction:column; align-items:center; justify-content:center; padding:12px; background:#FFFFFF; border:1px dashed #CBD5E1; border-radius:6px;">' +
-                            '<div style="font-size:11px; font-weight:bold; color:#2563EB; margin-bottom:8px;">🎨 AI 이미지/일러스트 생성 완료</div>' +
-                            '<img src="data:image/png;base64,' + generatedImageB64 + '" style="max-width:240px; max-height:200px; object-fit:contain; border-radius:4px; box-shadow:0 2px 8px rgba(0,0,0,0.08); background:#F8FAFC;" />' +
-                            '<div style="font-size:10.5px; color:#64748B; margin-top:8px;">아래 [커서 위치에 이미지 삽입] 버튼을 누르면 본문에 삽입됩니다.</div>' +
-                            '</div>';
-                        btnInsert.textContent = '🖼️ 커서 위치에 이미지 삽입';
-                        btnInsert.style.background = '#2563EB';
-                        btnInsert.style.color = '#FFFFFF';
-                        btnInsert.style.fontWeight = 'bold';
-                        btnInsert.disabled = false;
-                    } else {
-                        respEl.textContent = text;
-                        btnInsert.textContent = '커서 위치에 삽입';
-                        btnInsert.style.background = '#F1F5F9';
-                        btnInsert.style.color = '#334155';
-                        btnInsert.style.fontWeight = '500';
-                        if (text.trim()) {
-                            btnInsert.disabled = false;
-                            if (currentSelectedText) {
-                                document.getElementById('rhwp-ai-btn-replace').disabled = false;
-                            }
-                        }
-                    }
-                    respEl.scrollTop = respEl.scrollHeight;
-                }
-
-                if (!generatedImageB64) {
-                    var svgStr = extractSvgFromJs(text);
-                    if (svgStr) {
-                        renderSvgInBrowser(svgStr, function(b64) {
-                            applyResult(b64);
-                        });
-                        return;
-                    }
-                }
-                applyResult(generatedImageB64);
-            };
-
-            window._rhwpAiOnError = function(err) {
-                isGenerating = false;
-                generatedImageB64 = null;
-                btnSend.textContent = (currentMode === 'translate') ? '번역하기' : '요청하기';
-                btnSend.classList.remove('is-stop');
-                document.getElementById('rhwp-ai-progress').style.display = 'none';
-                var respEl = document.getElementById('rhwp-ai-response');
-                respEl.innerHTML = '<span style="color:#DC2626; font-weight:bold;">[오류 발생]</span><br>' + String(err).replace(/</g, '&lt;');
-            };
-
-            // 선택 영역 교체 (선택된 문구를 삭제하고 AI 변환 결과로 덮어쓰기)
-            document.getElementById('rhwp-ai-btn-replace').addEventListener('click', function() {
-                var text = fullResponse.trim();
-                if (!text) return;
-                var deps = window.rhwpStudio && window.rhwpStudio.plugins && window.rhwpStudio.plugins.deps;
-                var ih = deps && deps.getInputHandler ? deps.getInputHandler() : null;
-                try {
-                    if (ih && ih.cursor) {
-                        var hasSel = typeof ih.cursor.hasSelection === 'function' ? ih.cursor.hasSelection() : false;
-                        var savedRange = currentSelectionRange || window._rhwpLastSelectionRange;
-                        if (!hasSel && savedRange && savedRange.start && savedRange.end) {
-                            try {
-                                ih.cursor.clearSelection();
-                                ih.cursor.moveTo(savedRange.start);
-                                ih.cursor.setAnchor();
-                                ih.cursor.moveTo(savedRange.end);
-                                hasSel = typeof ih.cursor.hasSelection === 'function' ? ih.cursor.hasSelection() : false;
-                            } catch(eRestore) {}
-                        }
-                        if (hasSel && typeof ih.deleteSelection === 'function') {
-                            ih.deleteSelection();
-                        }
-                    }
-                } catch(eDel) {}
-                if (window.rhwpStudio && typeof window.rhwpStudio.insertTextAtCursor === 'function') {
-                    window.rhwpStudio.insertTextAtCursor(text);
-                } else if (ih && ih.textarea) {
-                    ih.active = true;
-                    if (ih.focusTextarea) ih.focusTextarea();
-                    var dt = new DataTransfer();
-                    dt.setData('text/plain', text);
-                    var ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
-                    ih.textarea.dispatchEvent(ev);
-                }
-                panel.style.display = 'none';
-            });
-
-            // 커서 위치에 삽입 (이미지 또는 텍스트)
-            document.getElementById('rhwp-ai-btn-insert').addEventListener('click', async function() {
-                if (generatedImageB64) {
-                    try {
-                        var bin = atob(generatedImageB64);
-                        var len = bin.length;
-                        var bytes = new Uint8Array(len);
-                        for (var i = 0; i < len; i++) {
-                            bytes[i] = bin.charCodeAt(i);
-                        }
-                        var blob = new Blob([bytes], { type: 'image/png' });
-
-                        // 1. rhwpStudio.insertImageAtCursor 직접 호출
-                        if (window.rhwpStudio && typeof window.rhwpStudio.insertImageAtCursor === 'function') {
-                            await window.rhwpStudio.insertImageAtCursor(blob, 'png');
-                        } else {
-                            // 2. ClipboardEvent paste 폴백
-                            var deps = window.rhwpStudio && window.rhwpStudio.plugins && window.rhwpStudio.plugins.deps;
-                            var ih = deps && deps.getInputHandler ? deps.getInputHandler() : null;
-                            if (ih && ih.textarea) {
-                                ih.active = true;
-                                if (ih.focusTextarea) ih.focusTextarea();
-                                var dt = new DataTransfer();
-                                dt.items.add(new File([blob], "ai_image.png", { type: 'image/png' }));
-                                var ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
-                                ih.textarea.dispatchEvent(ev);
-                            }
-                        }
-                    } catch(e) {
-                        console.error('Failed to insert AI generated image:', e);
-                    }
-                    panel.style.display = 'none';
-                    return;
-                }
-
-                var text = fullResponse.trim();
-                if (!text) return;
-                if (window.rhwpStudio && typeof window.rhwpStudio.insertTextAtCursor === 'function') {
-                    window.rhwpStudio.insertTextAtCursor(text);
-                } else {
-                    var deps = window.rhwpStudio && window.rhwpStudio.plugins && window.rhwpStudio.plugins.deps;
-                    var ih = deps && deps.getInputHandler ? deps.getInputHandler() : null;
-                    if (ih && ih.textarea) {
-                        ih.active = true;
-                        if (ih.focusTextarea) ih.focusTextarea();
-                        var dt = new DataTransfer();
-                        dt.setData('text/plain', text);
-                        var ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
-                        ih.textarea.dispatchEvent(ev);
-                    }
-                }
-                panel.style.display = 'none';
-            });
-
-            // 결과 복사하기
-            document.getElementById('rhwp-ai-btn-copy').addEventListener('click', function() {
-                var text = fullResponse.trim();
-                if (!text) return;
-                var btn = this;
-                navigator.clipboard.writeText(text).then(function() {
-                    var orig = btn.textContent;
-                    btn.textContent = '✓ 복사됨';
-                    setTimeout(function() { btn.textContent = orig; }, 1500);
-                }).catch(function() {
-                    var ta = document.createElement('textarea');
-                    ta.value = text;
-                    document.body.appendChild(ta);
-                    ta.select();
-                    document.execCommand('copy');
-                    document.body.removeChild(ta);
-                    var orig = btn.textContent;
-                    btn.textContent = '✓ 복사됨';
-                    setTimeout(function() { btn.textContent = orig; }, 1500);
-                });
-            });
-        })();
-        """
-        self.web_view.page().runJavaScript(panel_js)
+        # (AI 업무 도우미 패널은 기능 제거로 더 이상 넣지 않음)
 
     def _apply_default_font_and_size(self) -> None:
         """한글 에디터 기본 글꼴을 Pretendard 12pt로 설정 (문서가 있으면 본문 전체에 적용)"""
@@ -2554,7 +1296,6 @@ class RhwpEditorWidget(QWidget):
             return
         # DOM이 로드되자마자 우클릭 훅 및 AI 플로팅 패널 조기 주입
         self._inject_change_hook()
-        self._inject_ai_floating_panel()
 
         # WebEngine의 HTML 다운로드가 끝난 후에도 WebAssembly 컴파일 및 내부 문서 인스턴스화가 비동기로 진행됨
         # WASM doc 엔진이 완전히 준비될 때까지 안전하게 대기 후 표시

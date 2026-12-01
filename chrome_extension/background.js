@@ -32,6 +32,8 @@ function openProtocolInFront(urlToOpen) {
         if (!t || !t.id) return;
         if (t.windowId !== undefined) chrome.windows.update(t.windowId, { focused: true }).catch(() => {});
         var done = false;
+        var createdAt = Date.now();
+        var sawBlur = false;
         var cleanup = (restorePrevious) => {
           if (done) return;
           done = true;
@@ -43,9 +45,15 @@ function openProtocolInFront(urlToOpen) {
         var onActivated = (info) => {
           if (info.tabId !== t.id && info.windowId === t.windowId) cleanup(false);
         };
-        // [바로업무 열기]를 눌러 바로업무 창이 앞으로 오면 크롬이 포커스를 잃는다 → 빈 탭을 닫고 원래 탭으로
+        // '연결 프로그램 열기' 확인 창이 뜨거나 확장 팝업이 닫힐 때 크롬이 잠시 포커스를 잃으므로,
+        // 포커스를 잃을 때는 절대 탭을 닫지 않는다.
+        // 사용자가 [바로업무 열기]를 눌러 바로업무로 이동했다가 다시 크롬으로 돌아올 때 빈 탭을 정리한다.
         var onFocusChanged = (focusedWindowId) => {
-          if (focusedWindowId === chrome.windows.WINDOW_ID_NONE) setTimeout(() => cleanup(true), 300);
+          if (focusedWindowId === chrome.windows.WINDOW_ID_NONE) {
+            sawBlur = true;
+          } else if (sawBlur && focusedWindowId === t.windowId && (Date.now() - createdAt) >= 1200) {
+            cleanup(true);
+          }
         };
         chrome.tabs.onActivated.addListener(onActivated);
         chrome.windows.onFocusChanged.addListener(onFocusChanged);

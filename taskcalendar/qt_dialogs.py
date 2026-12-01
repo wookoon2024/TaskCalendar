@@ -1221,8 +1221,25 @@ class EntryDialog(QDialog):
             h_layout.setSpacing(4)
             h_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
-            self.title_input = EditableTitleLineEdit(entry.title if entry else "", self.header)
-            self.title_input.setPlaceholderText("메모 제목")
+            raw_title = (entry.title or "").strip() if entry else ""
+            init_title = "" if raw_title in ("제목 없음", "(제목 없음)") else raw_title
+            self.title_input = EditableTitleLineEdit(init_title, self.header)
+            init_ph = "메모 제목"
+            if not init_title and entry and (entry.description or "").strip():
+                from PySide6.QtGui import QTextDocument as _QTD
+                _doc = _QTD()
+                _desc = entry.description or ""
+                if "<" in _desc and (">" in _desc):
+                    _doc.setHtml(_desc)
+                    _plain = _doc.toPlainText()
+                else:
+                    _plain = _desc
+                for _line in _plain.splitlines():
+                    _s = _line.strip()
+                    if _s:
+                        init_ph = _s[:30]
+                        break
+            self.title_input.setPlaceholderText(init_ph)
             self._update_title_input_width()
             self.title_input.textChanged.connect(self._update_title_input_width)
             h_layout.addWidget(self.title_input)
@@ -1390,7 +1407,9 @@ class EntryDialog(QDialog):
 
             # Auto-save triggers
             self.title_input.textChanged.connect(self._trigger_auto_save)
+            self.title_input.textChanged.connect(self._sync_title_placeholder_from_body)
             self.description_input.textChanged.connect(self._trigger_auto_save)
+            self.description_input.textChanged.connect(self._sync_title_placeholder_from_body)
             self._save_timer = QTimer(self)
             self._save_timer.setSingleShot(True)
             self._save_timer.timeout.connect(self._auto_save_to_db)
@@ -2334,6 +2353,28 @@ class EntryDialog(QDialog):
             if parent and hasattr(parent, "_update_group_dialog_memos"):
                 parent._update_group_dialog_memos(self.entry)
             self._save_timer.start(400)
+
+    def _sync_title_placeholder_from_body(self) -> None:
+        if self.entry_type != EntryType.MEMO:
+            return
+        if not hasattr(self, "title_input") or self.title_input is None:
+            return
+        if self.title_input.text().strip():
+            return
+        plain = (
+            self.description_input.toPlainText()
+            if hasattr(self, "description_input") and self.description_input is not None
+            else ""
+        )
+        ph = "메모 제목"
+        for line in plain.splitlines():
+            s = line.strip()
+            if s:
+                ph = s[:30]
+                break
+        if self.title_input.placeholderText() != ph:
+            self.title_input.setPlaceholderText(ph)
+            self._update_title_input_width()
 
     def _update_title_input_width(self) -> None:
         if hasattr(self, "title_input"):
@@ -5050,6 +5091,28 @@ class FloatingGroupDialog(QDialog):
         else:
             self.update_open_statuses()
 
+    def _sync_title_placeholder_from_body(self) -> None:
+        if self.entry_type != EntryType.MEMO:
+            return
+        if not hasattr(self, "title_input") or self.title_input is None:
+            return
+        if self.title_input.text().strip():
+            return
+        plain = (
+            self.description_input.toPlainText()
+            if hasattr(self, "description_input") and self.description_input is not None
+            else ""
+        )
+        ph = "메모 제목"
+        for line in plain.splitlines():
+            s = line.strip()
+            if s:
+                ph = s[:30]
+                break
+        if self.title_input.placeholderText() != ph:
+            self.title_input.setPlaceholderText(ph)
+            self._update_title_input_width()
+
     def _update_title_input_width(self) -> None:
         if hasattr(self, "title_input") and self.title_input is not None:
             text = self.title_input.text() or self.title_input.placeholderText() or "그룹 이름"
@@ -5910,15 +5973,7 @@ class EntryViewDialog(QDialog):
             info_row.addWidget(title, 1)
             info_layout.addLayout(info_row)
         else:
-            title_row = QHBoxLayout()
-            title_row.setContentsMargins(0, 0, 0, 0)
-            title_row.setSpacing(8)
-            title_row.addWidget(self._muted("제목"))
-            title_value = QLineEdit((entry.title or "").strip() or "(제목 없음)")
-            title_value.setReadOnly(True)
-            title_row.addWidget(title_value, 1)
-            info_layout.addLayout(title_row)
-
+            # 일정 등록 창에는 '내용'만 있고 제목은 내용의 첫 줄이므로, 보기 창도 제목 칸 없이 일시 + 내용만 보여 준다
             info_row.addWidget(self._muted("일시"))
             when_value = QLineEdit(self._entry_when_text(entry))
             when_value.setReadOnly(True)
@@ -5933,11 +5988,9 @@ class EntryViewDialog(QDialog):
         self.content_view = QTextEdit()
         self.content_view.setReadOnly(True)
         desc_val = entry.description or ""
-        if not desc_val.strip().startswith("<"):
-            # 본문 첫 줄이 제목과 같으면(일정은 본문 첫 줄이 제목 역할) 중복 표시하지 않는다
-            lines = desc_val.splitlines()
-            if entry.title and lines and lines[0].strip() == entry.title.strip():
-                desc_val = "\n".join(lines[1:]).lstrip("\n")
+        if self.entry_type != EntryType.MEMO and not desc_val.strip() and (entry.title or "").strip():
+            # 내용 없이 제목만 있는 일정(브라우저 연동 등으로 등록)은 제목을 내용으로 보여 준다
+            desc_val = entry.title.strip()
         if desc_val.strip().startswith("<"):
             self.content_view.setHtml(desc_val)
         else:
@@ -6199,6 +6252,9 @@ class SettingsNavDelegate(QStyledItemDelegate):
 
 
 class SettingsDialog(QDialog):
+    # [적용]: 창을 닫지 않고 지금 값을 본 창에 반영하도록 알림 (값은 self.result)
+    apply_requested = Signal()
+
     @staticmethod
     def _scroll_page(page: QWidget) -> QScrollArea:
         """설정 화면 한 장을 세로 스크롤 영역에 넣는다 (글자를 키워도 아래 내용이 눌려 잘리지 않게)."""
@@ -6303,7 +6359,7 @@ class SettingsDialog(QDialog):
         title_row.addWidget(ver_badge)
         title_row.addStretch(1)
         title_box.addLayout(title_row)
-        subtitle = QLabel("기본, 캘린더, 메모, 문서, 업무, 스킨, 단축키, 데이터, AI 설정을 여기에서 관리합니다.")
+        subtitle = QLabel("기본, 캘린더, 메모, 문서, 업무, 스킨, 단축키, 데이터 설정을 여기에서 관리합니다.")
         subtitle.setObjectName("subtitle")
         title_box.addWidget(subtitle)
         root.addLayout(title_box)
@@ -6328,7 +6384,6 @@ class SettingsDialog(QDialog):
             ("스킨", 5),
             ("단축키", 6),
             ("데이터", 7),
-            ("AI", 8),
         ]
         for label, idx in items:
             item = QListWidgetItem(label)
@@ -6922,8 +6977,8 @@ class SettingsDialog(QDialog):
         self.memo_shortcut_key_combo.setMinimumWidth(72)
         self.memo_shortcut_key_combo.setMaximumWidth(88)
         memo_row.addWidget(self.memo_shortcut_key_combo)
-        self.memo_default_btn = QPushButton("기본값(F4)")
-        self.memo_default_btn.setToolTip("메모 토글 단축키를 기본값인 F4로 설정합니다.")
+        self.memo_default_btn = QPushButton("기본값(Ctrl+Shift+A)")
+        self.memo_default_btn.setToolTip("메모 토글 단축키를 기본값인 Ctrl+Shift+A로 설정합니다.")
         self.memo_default_btn.clicked.connect(self._set_memo_default)
         memo_row.addWidget(self.memo_default_btn)
         memo_row.addStretch(1)
@@ -6977,8 +7032,8 @@ class SettingsDialog(QDialog):
         self.doc_shortcut_key_combo.setMinimumWidth(72)
         self.doc_shortcut_key_combo.setMaximumWidth(88)
         doc_row.addWidget(self.doc_shortcut_key_combo)
-        self.doc_default_btn = QPushButton("기본값(F5)")
-        self.doc_default_btn.setToolTip("문서 토글 단축키를 기본값인 F5로 설정합니다.")
+        self.doc_default_btn = QPushButton("기본값(Ctrl+Shift+B)")
+        self.doc_default_btn.setToolTip("문서 토글 단축키를 기본값인 Ctrl+Shift+B로 설정합니다.")
         self.doc_default_btn.clicked.connect(self._set_doc_default)
         doc_row.addWidget(self.doc_default_btn)
         doc_row.addStretch(1)
@@ -7032,8 +7087,8 @@ class SettingsDialog(QDialog):
         self.work_shortcut_key_combo.setMinimumWidth(72)
         self.work_shortcut_key_combo.setMaximumWidth(88)
         work_row.addWidget(self.work_shortcut_key_combo)
-        self.work_default_btn = QPushButton("기본값(F6)")
-        self.work_default_btn.setToolTip("업무 토글 단축키를 기본값인 F6으로 설정합니다.")
+        self.work_default_btn = QPushButton("기본값(Ctrl+Shift+C)")
+        self.work_default_btn.setToolTip("업무 토글 단축키를 기본값인 Ctrl+Shift+C로 설정합니다.")
         self.work_default_btn.clicked.connect(self._set_work_default)
         work_row.addWidget(self.work_default_btn)
         work_row.addStretch(1)
@@ -7065,8 +7120,8 @@ class SettingsDialog(QDialog):
         self.work_shortcut_key_combo.currentIndexChanged.connect(self._on_work_shortcut_changed)
 
         reset_all_row = QHBoxLayout()
-        reset_all_btn = QPushButton("단축키 기본값 초기화 (캘린더: F3, 메모: F4, 문서: F5, 업무: F6)")
-        reset_all_btn.setToolTip("캘린더(F3), 메모(F4), 문서(F5), 업무(F6) 단축키를 기본값으로 일괄 재설정합니다.")
+        reset_all_btn = QPushButton("단축키 기본값 초기화 (캘린더: F3, 메모: Ctrl+Shift+A, 문서: Ctrl+Shift+B, 업무: Ctrl+Shift+C)")
+        reset_all_btn.setToolTip("캘린더(F3), 메모(Ctrl+Shift+A), 문서(Ctrl+Shift+B), 업무(Ctrl+Shift+C) 단축키를 기본값으로 일괄 재설정합니다.")
         reset_all_btn.clicked.connect(self._reset_all_shortcuts_default)
         reset_all_row.addWidget(reset_all_btn)
         reset_all_row.addStretch(1)
@@ -7412,30 +7467,6 @@ class SettingsDialog(QDialog):
         pg_work_layout.setContentsMargins(0, 0, 0, 0)
         pg_work_layout.setSpacing(10)
 
-        # 1. Windows 탐색기 연동 카드
-        ctx_card = QFrame()
-        ctx_card.setObjectName("card")
-        ctx_layout = QVBoxLayout(ctx_card)
-        ctx_layout.setContentsMargins(14, 12, 14, 12)
-        ctx_layout.setSpacing(8)
-        ctx_title = QLabel("Windows 탐색기 우클릭 연동")
-        ctx_title.setObjectName("sectionTitle")
-        ctx_layout.addWidget(ctx_title)
-
-        self.work_context_menu_check = QCheckBox("탐색기 마우스 우클릭 메뉴 연동 사용")
-        self.work_context_menu_check.setChecked(self._work_enable_context_menu)
-        ctx_layout.addWidget(self.work_context_menu_check)
-
-        ctx_desc = QLabel(
-            "문서 파일(*.hwp, *.hwpx, *.pdf, *.docx 등) 또는 폴더를 마우스 우클릭했을 때\n"
-            "'바로업무 업무로 등록' 및 '바로업무 첨부파일로 등록' 메뉴를 제공합니다."
-        )
-        ctx_desc.setObjectName("subtitle")
-        ctx_desc.setWordWrap(True)
-        ctx_layout.addWidget(ctx_desc)
-
-        pg_work_layout.addWidget(ctx_card)
-
         # 2. 업무 등록 및 첨부파일 기본 옵션 카드
         opt_card = QFrame()
         opt_card.setObjectName("card")
@@ -7500,26 +7531,25 @@ class SettingsDialog(QDialog):
         self.pages.addWidget(self._scroll_page(page_shortcuts))
         self.pages.addWidget(self._scroll_page(page_data))
 
-        # Page 8: AI 연결 (예전 단독 [AI 설정] 창을 환경설정 안으로 옮김, [적용] 때 함께 저장)
-        from taskcalendar.ai_assistant import AISettingsPanel
-
-        self.ai_panel = AISettingsPanel()
-        self.pages.addWidget(self._scroll_page(self.ai_panel))
-
         body_layout.addWidget(self.pages, 1)
         root.addLayout(body_layout, 1)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(self._save)
-        buttons.rejected.connect(self.reject)
-        save_button = buttons.button(QDialogButtonBox.Save)
-        if save_button is not None:
-            save_button.setObjectName("primary")
-            save_button.setText("적용")
-        cancel_button = buttons.button(QDialogButtonBox.Cancel)
-        if cancel_button is not None:
-            cancel_button.setText("취소")
-        root.addWidget(buttons)
+        # 버튼 순서: [적용] 반영하고 창은 그대로 · [확인] 반영 후 닫기 · [닫기] 반영 없이 닫기
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        buttons.addStretch(1)
+        apply_button = QPushButton("적용")
+        apply_button.clicked.connect(self._apply)
+        ok_button = QPushButton("확인")
+        ok_button.setObjectName("primary")
+        ok_button.setDefault(True)
+        ok_button.clicked.connect(self._save)
+        close_button = QPushButton("닫기")
+        close_button.clicked.connect(self.reject)
+        for b in (apply_button, ok_button, close_button):
+            b.setMinimumWidth(scale_px(96))
+            buttons.addWidget(b)
+        root.addLayout(buttons)
 
         self.nav_list.currentRowChanged.connect(self.pages.setCurrentIndex)
         
@@ -7537,8 +7567,6 @@ class SettingsDialog(QDialog):
             self.nav_list.setCurrentRow(6)
         elif initial_tab == "data":
             self.nav_list.setCurrentRow(7)
-        elif initial_tab == "ai":
-            self.nav_list.setCurrentRow(8)
         else:
             self.nav_list.setCurrentRow(0)
 
@@ -7590,7 +7618,8 @@ class SettingsDialog(QDialog):
             values["doc_reply_quick_buttons"] = buttons
         return values
 
-    def _save(self) -> None:
+    def _build_result(self) -> bool:
+        """입력값을 검사해 self.result 를 만든다. 문제가 있으면 안내하고 False."""
         cal_modifiers: list[str] = []
         if self.shortcut_ctrl_check.isChecked():
             cal_modifiers.append("Ctrl")
@@ -7602,7 +7631,7 @@ class SettingsDialog(QDialog):
         if not cal_modifiers and not (cal_key_token.startswith("F") and cal_key_token[1:].isdigit()):
             QMessageBox.warning(self, "입력 오류", "캘린더 단독 키는 F1~F12만 설정할 수 있습니다.")
             self.nav_list.setCurrentRow(6)
-            return
+            return False
         cal_shortcut = "+".join(cal_modifiers + [cal_key_token]) if cal_modifiers else cal_key_token
         cal_available, cal_message = self._check_shortcut_availability(cal_shortcut, target="calendar")
         if not cal_available:
@@ -7610,7 +7639,7 @@ class SettingsDialog(QDialog):
             self.shortcut_status_label.setText(cal_message)
             self.nav_list.setCurrentRow(6)
             QMessageBox.warning(self, "단축키 오류", f"캘린더 단축키 오류: {cal_message}")
-            return
+            return False
 
         memo_modifiers: list[str] = []
         if self.memo_shortcut_ctrl_check.isChecked():
@@ -7623,7 +7652,7 @@ class SettingsDialog(QDialog):
         if not memo_modifiers and not (memo_key_token.startswith("F") and memo_key_token[1:].isdigit()):
             QMessageBox.warning(self, "입력 오류", "메모 단독 키는 F1~F12만 설정할 수 있습니다.")
             self.nav_list.setCurrentRow(6)
-            return
+            return False
         memo_shortcut = "+".join(memo_modifiers + [memo_key_token]) if memo_modifiers else memo_key_token
         memo_available, memo_message = self._check_shortcut_availability(memo_shortcut, target="memo")
         if not memo_available:
@@ -7631,7 +7660,7 @@ class SettingsDialog(QDialog):
             self.memo_shortcut_status_label.setText(memo_message)
             self.nav_list.setCurrentRow(6)
             QMessageBox.warning(self, "단축키 오류", f"메모 단축키 오류: {memo_message}")
-            return
+            return False
 
         doc_modifiers: list[str] = []
         if self.doc_shortcut_ctrl_check.isChecked():
@@ -7644,7 +7673,7 @@ class SettingsDialog(QDialog):
         if not doc_modifiers and not (doc_key_token.startswith("F") and doc_key_token[1:].isdigit()):
             QMessageBox.warning(self, "입력 오류", "문서 단독 키는 F1~F12만 설정할 수 있습니다.")
             self.nav_list.setCurrentRow(6)
-            return
+            return False
         doc_shortcut = "+".join(doc_modifiers + [doc_key_token]) if doc_modifiers else doc_key_token
         doc_available, doc_message = self._check_shortcut_availability(doc_shortcut, target="doc")
         if not doc_available:
@@ -7652,7 +7681,7 @@ class SettingsDialog(QDialog):
             self.doc_shortcut_status_label.setText(doc_message)
             self.nav_list.setCurrentRow(6)
             QMessageBox.warning(self, "단축키 오류", f"문서 단축키 오류: {doc_message}")
-            return
+            return False
 
         work_modifiers: list[str] = []
         if self.work_shortcut_ctrl_check.isChecked():
@@ -7665,7 +7694,7 @@ class SettingsDialog(QDialog):
         if not work_modifiers and not (work_key_token.startswith("F") and work_key_token[1:].isdigit()):
             QMessageBox.warning(self, "입력 오류", "업무 단독 키는 F1~F12만 설정할 수 있습니다.")
             self.nav_list.setCurrentRow(6)
-            return
+            return False
         work_shortcut = "+".join(work_modifiers + [work_key_token]) if work_modifiers else work_key_token
         work_available, work_message = self._check_shortcut_availability(work_shortcut, target="work")
         if not work_available:
@@ -7673,7 +7702,7 @@ class SettingsDialog(QDialog):
             self.work_shortcut_status_label.setText(work_message)
             self.nav_list.setCurrentRow(6)
             QMessageBox.warning(self, "단축키 오류", f"업무 단축키 오류: {work_message}")
-            return
+            return False
 
         shortcuts_set = {
             normalize_shortcut(cal_shortcut),
@@ -7684,9 +7713,7 @@ class SettingsDialog(QDialog):
         if len(shortcuts_set) < 4:
             QMessageBox.warning(self, "단축키 중복", "캘린더, 메모, 문서, 업무 단축키는 서로 달라야 합니다.")
             self.nav_list.setCurrentRow(6)
-            return
-
-        self.ai_panel.save()  # 바뀐 것이 있을 때만 저장
+            return False
 
         selected_task_statuses = [
             st for st, cb in getattr(self, "task_status_checks", {}).items() if cb.isChecked()
@@ -7721,7 +7748,6 @@ class SettingsDialog(QDialog):
             "show_window_controls": self.window_controls_check.isChecked(),
             "ui_font_family": self.ui_font_family_combo.currentFont().family() or DEFAULT_FAMILY,
             "ui_font_scale": str(self.ui_font_scale_combo.currentData() or DEFAULT_SCALE),
-            "work_enable_context_menu": self.work_context_menu_check.isChecked(),
             "doc_reply_settings": self._collect_doc_reply_settings(),
             "work_copy_attachments_default": self.work_copy_attachments_check.isChecked(),
             "work_delete_attachments_default": self.work_delete_attachments_check.isChecked(),
@@ -7732,8 +7758,17 @@ class SettingsDialog(QDialog):
             "desktop_widget_locked": self.desktop_widget_locked_check.isChecked(),
             "desktop_widget_opacity": int(self.desktop_widget_opacity_combo.currentData() or 85),
         }
-        self.accept()
+        return True
 
+    def _save(self) -> None:
+        """[확인]: 적용하고 닫는다."""
+        if self._build_result():
+            self.accept()
+
+    def _apply(self) -> None:
+        """[적용]: 창을 닫지 않고 본 창에 반영한다."""
+        if self._build_result():
+            self.apply_requested.emit()
 
     def _show_third_party_notices(self) -> None:
         from taskcalendar.third_party_notices import (
@@ -7880,28 +7915,28 @@ class SettingsDialog(QDialog):
         self._on_cal_shortcut_changed()
 
     def _set_memo_default(self) -> None:
-        self.memo_shortcut_ctrl_check.setChecked(False)
-        self.memo_shortcut_shift_check.setChecked(False)
+        self.memo_shortcut_ctrl_check.setChecked(True)
+        self.memo_shortcut_shift_check.setChecked(True)
         self.memo_shortcut_alt_check.setChecked(False)
-        idx = self.memo_shortcut_key_combo.findData("F4")
+        idx = self.memo_shortcut_key_combo.findData("A")
         if idx >= 0:
             self.memo_shortcut_key_combo.setCurrentIndex(idx)
         self._on_memo_shortcut_changed()
 
     def _set_doc_default(self) -> None:
-        self.doc_shortcut_ctrl_check.setChecked(False)
-        self.doc_shortcut_shift_check.setChecked(False)
+        self.doc_shortcut_ctrl_check.setChecked(True)
+        self.doc_shortcut_shift_check.setChecked(True)
         self.doc_shortcut_alt_check.setChecked(False)
-        idx = self.doc_shortcut_key_combo.findData("F5")
+        idx = self.doc_shortcut_key_combo.findData("B")
         if idx >= 0:
             self.doc_shortcut_key_combo.setCurrentIndex(idx)
         self._on_doc_shortcut_changed()
 
     def _set_work_default(self) -> None:
-        self.work_shortcut_ctrl_check.setChecked(False)
-        self.work_shortcut_shift_check.setChecked(False)
+        self.work_shortcut_ctrl_check.setChecked(True)
+        self.work_shortcut_shift_check.setChecked(True)
         self.work_shortcut_alt_check.setChecked(False)
-        idx = self.work_shortcut_key_combo.findData("F6")
+        idx = self.work_shortcut_key_combo.findData("C")
         if idx >= 0:
             self.work_shortcut_key_combo.setCurrentIndex(idx)
         self._on_work_shortcut_changed()
@@ -7914,24 +7949,24 @@ class SettingsDialog(QDialog):
         if idx_cal >= 0:
             self.shortcut_key_combo.setCurrentIndex(idx_cal)
 
-        self.memo_shortcut_ctrl_check.setChecked(False)
-        self.memo_shortcut_shift_check.setChecked(False)
+        self.memo_shortcut_ctrl_check.setChecked(True)
+        self.memo_shortcut_shift_check.setChecked(True)
         self.memo_shortcut_alt_check.setChecked(False)
-        idx_memo = self.memo_shortcut_key_combo.findData("F4")
+        idx_memo = self.memo_shortcut_key_combo.findData("A")
         if idx_memo >= 0:
             self.memo_shortcut_key_combo.setCurrentIndex(idx_memo)
 
-        self.doc_shortcut_ctrl_check.setChecked(False)
-        self.doc_shortcut_shift_check.setChecked(False)
+        self.doc_shortcut_ctrl_check.setChecked(True)
+        self.doc_shortcut_shift_check.setChecked(True)
         self.doc_shortcut_alt_check.setChecked(False)
-        idx_doc = self.doc_shortcut_key_combo.findData("F5")
+        idx_doc = self.doc_shortcut_key_combo.findData("B")
         if idx_doc >= 0:
             self.doc_shortcut_key_combo.setCurrentIndex(idx_doc)
 
-        self.work_shortcut_ctrl_check.setChecked(False)
-        self.work_shortcut_shift_check.setChecked(False)
+        self.work_shortcut_ctrl_check.setChecked(True)
+        self.work_shortcut_shift_check.setChecked(True)
         self.work_shortcut_alt_check.setChecked(False)
-        idx_work = self.work_shortcut_key_combo.findData("F6")
+        idx_work = self.work_shortcut_key_combo.findData("C")
         if idx_work >= 0:
             self.work_shortcut_key_combo.setCurrentIndex(idx_work)
 
@@ -9896,7 +9931,7 @@ class WelcomeFeatureIntroDialog(QDialog):
   · 캘린더에 표시할 처리상태를 고를 수 있습니다.
   · 음력 표시 주기(6종)와 24절기 표시
   · 메모 기본 색상·투명도·크기·글자 크기
-  · 문서 완료 항목 취소선, 탐색기 우클릭 연동
+  · 문서 완료 항목 취소선
 
 <b>□ 스킨</b>
   · 라이트·웜·블랙·핑크·민트·라벤더 6종 테마

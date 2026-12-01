@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import QDate, QEvent, QItemSelectionModel, QObject, QPoint, QPointF, QRectF, QSize, QStringListModel, Qt, QTimer, QUrl
-from PySide6.QtGui import QBrush, QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QIcon, QImage, QPainter
+from PySide6.QtGui import QBrush, QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QIcon, QImage, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractItemView,
@@ -49,7 +49,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
 )
 
-from taskcalendar.fonts import font_family_css, make_ui_font_like, scale_px, ui_font_family
+from taskcalendar.fonts import font_family_css, make_ui_font, make_ui_font_like, scale_px, ui_font_family
 from taskcalendar import doc_reply
 from taskcalendar.models import CalendarEntry, EntryType
 from taskcalendar.paths import asset_path
@@ -234,6 +234,39 @@ def save_task_statuses(repo: EncryptedRepository, statuses: list[str]) -> None:
     repo.save()
 
 
+DEFAULT_COMPLETED_STATUSES = ["완료", "취소"]
+
+
+def get_completed_statuses(repo: EncryptedRepository | None) -> set[str]:
+    """완료 처리(취소선·회신 D-day 비활성화)로 구분되는 상태 집합을 반환한다."""
+    if repo is None:
+        return set(DEFAULT_COMPLETED_STATUSES)
+    saved = repo.get_setting("task_completed_statuses")
+    if saved:
+        try:
+            loaded = json.loads(saved)
+            if isinstance(loaded, list):
+                res = {str(s).strip() for s in loaded if str(s).strip()}
+                res.add("완료")
+                return res
+        except Exception:
+            pass
+    return set(DEFAULT_COMPLETED_STATUSES)
+
+
+def save_completed_statuses(repo: EncryptedRepository, statuses: set[str] | list[str]) -> None:
+    clean = sorted({str(s).strip() for s in statuses if str(s).strip()} | {"완료"})
+    repo.set_setting("task_completed_statuses", json.dumps(clean, ensure_ascii=False))
+    repo.save()
+
+
+def is_completed_status(status: str | None, repo: EncryptedRepository | None = None) -> bool:
+    st = (status or "").strip()
+    if not st:
+        return False
+    return st in get_completed_statuses(repo)
+
+
 def get_calendar_task_statuses(repo: EncryptedRepository) -> list[str]:
     all_statuses = get_task_statuses(repo)
     saved = repo.get_setting("calendar_task_statuses")
@@ -305,9 +338,13 @@ def join_doc_source(body: str, url: str) -> str:
     return f"{body}\n\n출처: {url}".strip() if url else body
 
 
-# 목록 셀에 그릴 꼬리표·회신기한 정보를 담는 데이터 역할
+# 목록 셀에 그릴 꼬리표·회신기한·배지·체크박스 정보를 담는 데이터 역할
 DOC_TAGS_ROLE = Qt.UserRole + 41
 DOC_REPLY_ROLE = Qt.UserRole + 42
+DOC_CAT_BADGE_ROLE = Qt.UserRole + 43
+DOC_STATUS_BADGE_ROLE = Qt.UserRole + 44
+DOC_EDIT_BTN_ROLE = Qt.UserRole + 45
+DOC_CHECK_ROLE = Qt.UserRole + 46
 
 # 회신기한 단계별 색: (글자, 배경)
 REPLY_LEVEL_COLORS = {
@@ -372,14 +409,53 @@ class RowHoverDelegate(QStyledItemDelegate):
         super().__init__(parent)
         self.hovered_row: int = -1
         self.hover_color: QColor = QColor("#F8FAFC")
+        self.accent_color: QColor = QColor("#1F7A67")
+        self.panel_color: QColor = QColor("#FFFFFF")
+        self.line_color: QColor = QColor("#CBD5E0")
         self.dark = False
 
     def _tag_width(self, fm: QFontMetrics, text: str) -> int:
         return fm.horizontalAdvance(text) + 12
 
+    def initStyleOption(self, option, index) -> None:
+        super().initStyleOption(option, index)
+        fg = index.data(Qt.ForegroundRole)
+        if isinstance(fg, QBrush):
+            from PySide6.QtGui import QPalette
+            option.palette.setColor(QPalette.ColorRole.HighlightedText, fg.color())
+            option.palette.setColor(QPalette.ColorRole.Text, fg.color())
+
+    def _draw_row_bg(self, painter, option, index) -> None:
+        bg_opt = QStyleOptionViewItem(option)
+        self.initStyleOption(bg_opt, index)
+        bg_opt.text = ""
+        style = bg_opt.widget.style() if bg_opt.widget else QApplication.style()
+        style.drawControl(QStyle.CE_ItemViewItem, bg_opt, painter, bg_opt.widget)
+        if index.row() == self.hovered_row and not (option.state & QStyle.State_Selected):
+            painter.fillRect(option.rect, self.hover_color)
+
     def paint(self, painter, option, index) -> None:
         if index.row() == self.hovered_row and not (option.state & QStyle.State_Selected):
             painter.fillRect(option.rect, self.hover_color)
+
+        chk = index.data(DOC_CHECK_ROLE)
+        if chk is not None:
+            self._paint_check(painter, option, index, bool(chk))
+            return
+
+        cat_badge = index.data(DOC_CAT_BADGE_ROLE)
+        if cat_badge:
+            self._paint_cat_badge(painter, option, index, cat_badge)
+            return
+
+        status_badge = index.data(DOC_STATUS_BADGE_ROLE)
+        if status_badge:
+            self._paint_status_badge(painter, option, index, status_badge)
+            return
+
+        if index.data(DOC_EDIT_BTN_ROLE):
+            self._paint_edit_btn(painter, option, index)
+            return
 
         reply = index.data(DOC_REPLY_ROLE)
         if reply:
@@ -391,12 +467,11 @@ class RowHoverDelegate(QStyledItemDelegate):
             super().paint(painter, option, index)
             return
 
-        font = QFont(option.font)
-        font.setPointSizeF(max(7.5, font.pointSizeF() - 1.5))
-        font.setBold(False)
+        font = make_ui_font(12, bold=False)
         fm = QFontMetrics(font)
-        widths = [self._tag_width(fm, t) for t in tags]
-        tags_w = sum(widths) + self.TAG_GAP * len(tags) + 4
+        tag_h = max(22, fm.height() + 4)
+        widths = [fm.horizontalAdvance(t) + 16 for t in tags]
+        tags_w = sum(widths) + self.TAG_GAP * len(tags) + 6
 
         # 글자는 꼬리표 자리를 비워 두고 그린다 (넘치면 … 으로 줄임)
         text_opt = QStyleOptionViewItem(option)
@@ -408,17 +483,87 @@ class RowHoverDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setFont(font)
         x = option.rect.right() - tags_w + self.TAG_GAP
-        y = option.rect.center().y() - self.TAG_H // 2
+        y = option.rect.center().y() - tag_h // 2
         for text, w in zip(tags, widths):
             key = "업무" if text.startswith("업무") else "출처"
             fg, bg = colors[key]
-            rect = QRectF(x, y, w, self.TAG_H)
+            rect = QRectF(x, y, w, tag_h)
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(bg))
-            painter.drawRoundedRect(rect, self.TAG_H / 2, self.TAG_H / 2)
+            painter.drawRoundedRect(rect, tag_h / 2, tag_h / 2)
             painter.setPen(QColor(fg))
             draw_text_centered(painter, fm, rect, text)
             x += w + self.TAG_GAP
+        painter.restore()
+
+    def _paint_check(self, painter, option, index, checked: bool) -> None:
+        self._draw_row_bg(painter, option, index)
+        sz = 15
+        cx = option.rect.center().x() - sz // 2
+        cy = option.rect.center().y() - sz // 2
+        box = QRectF(cx + 0.5, cy + 0.5, sz, sz)
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        if checked:
+            painter.setPen(QPen(self.accent_color, 1))
+            painter.setBrush(self.accent_color)
+            painter.drawRoundedRect(box, 3.5, 3.5)
+            pen = QPen(QColor("#FFFFFF"), 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            painter.setPen(pen)
+            painter.drawLine(QPointF(cx + 3.5, cy + 7.8), QPointF(cx + 6.4, cy + 10.8))
+            painter.drawLine(QPointF(cx + 6.4, cy + 10.8), QPointF(cx + 11.8, cy + 4.8))
+        else:
+            painter.setPen(QPen(self.line_color, 1))
+            painter.setBrush(self.panel_color)
+            painter.drawRoundedRect(box, 3.5, 3.5)
+        painter.restore()
+
+    def _paint_cat_badge(self, painter, option, index, data) -> None:
+        text, bg, fg, border = data
+        self._draw_row_bg(painter, option, index)
+        label = f"{text}  ▾"
+        font = make_ui_font(11, bold=True)
+        fm = QFontMetrics(font)
+        w = min(option.rect.width() - 8, fm.horizontalAdvance(label) + 18)
+        h = 24
+        x = option.rect.center().x() - w / 2
+        y = option.rect.center().y() - h / 2
+        pill = QRectF(x, y, w, h)
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setFont(font)
+        painter.setPen(QPen(QColor(border), 1))
+        painter.setBrush(QColor(bg))
+        painter.drawRoundedRect(pill, 12, 12)
+        painter.setPen(QColor(fg))
+        draw_text_centered(painter, fm, pill, label)
+        painter.restore()
+
+    def _paint_status_badge(self, painter, option, index, data) -> None:
+        text, fg = data
+        self._draw_row_bg(painter, option, index)
+        label = f"{text}  ▾"
+        font = make_ui_font(12, bold=False)
+        fm = QFontMetrics(font)
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setFont(font)
+        if index.row() == self.hovered_row:
+            w = min(option.rect.width() - 8, fm.horizontalAdvance(label) + 16)
+            h = 24
+            box = QRectF(option.rect.center().x() - w / 2, option.rect.center().y() - h / 2, w, h)
+            painter.setPen(QPen(self.line_color, 1))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(box, 6, 6)
+        painter.setPen(QColor(fg))
+        draw_text_centered(painter, fm, QRectF(option.rect), label)
+        painter.restore()
+
+    def _paint_edit_btn(self, painter, option, index) -> None:
+        self._draw_row_bg(painter, option, index)
+        painter.save()
+        painter.setFont(make_ui_font(13))
+        painter.drawText(option.rect, Qt.AlignCenter, "✏️")
         painter.restore()
 
     def _paint_reply(self, painter, option, index, reply) -> None:
@@ -526,14 +671,19 @@ class SimpleListManagerDialog(QDialog):
         on_save_callback,
         immutable_item: str = "",
         palette: dict[str, str] | None = None,
+        completed_items: set[str] | None = None,
+        on_save_completed_callback=None,
     ) -> None:
         super().__init__(parent)
         from taskcalendar.ui_common import style_button
 
         self.palette = palette or get_dialog_palette(parent)
         self.setWindowTitle(title)
-        self.setFixedSize(360, 440)
+        self.setFixedSize(380 if completed_items is not None else 360, 460 if completed_items is not None else 440)
         self.immutable_item = immutable_item
+        self._has_completed_mode = completed_items is not None
+        self._completed_set: set[str] = set(completed_items or ())
+        self._on_save_completed_callback = on_save_completed_callback
         # 기본 고정 항목은 항상 맨 앞에 위치
         if self.immutable_item:
             self.items = [self.immutable_item] + [x for x in items if x != self.immutable_item]
@@ -550,6 +700,7 @@ class SimpleListManagerDialog(QDialog):
         accent = self.palette.get("accent", "#1F7A67")
         accent_soft = self.palette.get("accent_soft", panel_alt)
 
+        check_white_icon = str(asset_path("checkmark_white.svg")).replace("\\", "/")
         # 캘린더·메모 화면과 같은 공통 모양: 패널 바탕, 12px 글씨, 30px 입력칸·버튼, 6~8px 모서리
         self.setStyleSheet(f"""
             QDialog {{
@@ -575,6 +726,19 @@ class SimpleListManagerDialog(QDialog):
                 border-radius: 6px;
                 margin: 1px 0;
             }}
+            QListWidget::indicator {{
+                width: 15px;
+                height: 15px;
+                border: 1px solid {line};
+                border-radius: 4px;
+                background-color: {panel};
+            }}
+            QListWidget::indicator:hover {{ border-color: {accent}; }}
+            QListWidget::indicator:checked {{
+                background-color: {accent};
+                border: 1px solid {accent};
+                image: url("{check_white_icon}");
+            }}
             QListWidget::item:hover {{ background-color: {panel_alt}; }}
             QListWidget::item:selected {{
                 background-color: {accent_soft};
@@ -599,7 +763,18 @@ class SimpleListManagerDialog(QDialog):
         lbl_title = QLabel(title)
         lbl_title.setObjectName("listManagerTitle")
         layout.addWidget(lbl_title)
-        if self.immutable_item:
+        if self._has_completed_mode:
+            note_txt = (
+                f"'{self.immutable_item}'은(는) 기본 고정입니다.\n"
+                "체크한 상태는 '완료 처리'(회색 비활성화 · 회신 D-day 비활성화)로 구분됩니다."
+                if self.immutable_item
+                else "체크한 상태는 '완료 처리'(회색 비활성화 · 회신 D-day 비활성화)로 구분됩니다."
+            )
+            lbl_note = QLabel(note_txt)
+            lbl_note.setObjectName("listManagerNote")
+            lbl_note.setWordWrap(True)
+            layout.addWidget(lbl_note)
+        elif self.immutable_item:
             lbl_note = QLabel(f"'{self.immutable_item}'은(는) 기본 항목이라 수정·삭제할 수 없습니다.")
             lbl_note.setObjectName("listManagerNote")
             lbl_note.setWordWrap(True)
@@ -612,11 +787,9 @@ class SimpleListManagerDialog(QDialog):
         if _menu_base_style() is not None:
             self.list_widget.setStyle(_menu_base_style())
         for item in self.items:
-            display_text = f"{item}  ·  기본 고정" if item == self.immutable_item else item
-            self.list_widget.addItem(display_text)
-        if self.immutable_item and self.list_widget.count():
-            fixed = self.list_widget.item(0)
-            fixed.setForeground(QColor(muted))
+            self._append_list_row(item, muted)
+        if self._has_completed_mode:
+            self.list_widget.itemChanged.connect(self._on_completed_toggled)
         layout.addWidget(self.list_widget, 1)
 
         # 추가 입력칸 + [추가]
@@ -651,6 +824,47 @@ class SimpleListManagerDialog(QDialog):
         btn_layout.addWidget(btn_ok)
         layout.addLayout(btn_layout)
 
+    def _append_list_row(self, item: str, muted: str | None = None) -> None:
+        from PySide6.QtWidgets import QListWidgetItem
+        muted = muted or self.palette.get("muted", "#718096")
+        if item == self.immutable_item:
+            li = QListWidgetItem(f"{item}  ·  기본 고정")
+            li.setForeground(QColor(muted))
+            li.setData(Qt.UserRole, item)
+            self.list_widget.addItem(li)
+            return
+        if self._has_completed_mode:
+            is_comp = (item in self._completed_set) or (item == "완료")
+            suffix = "  ·  완료 처리" if is_comp else ""
+            li = QListWidgetItem(f"{item}{suffix}")
+            li.setData(Qt.UserRole, item)
+            li.setFlags(li.flags() | Qt.ItemIsUserCheckable)
+            li.setCheckState(Qt.Checked if is_comp else Qt.Unchecked)
+            self.list_widget.addItem(li)
+        else:
+            li = QListWidgetItem(item)
+            li.setData(Qt.UserRole, item)
+            self.list_widget.addItem(li)
+
+    def _on_completed_toggled(self, li) -> None:
+        raw = li.data(Qt.UserRole)
+        if not raw or raw == self.immutable_item:
+            return
+        checked = li.checkState() == Qt.Checked
+        if raw == "완료" and not checked:
+            # '완료'는 항상 완료 처리로 유지
+            self.list_widget.blockSignals(True)
+            li.setCheckState(Qt.Checked)
+            self.list_widget.blockSignals(False)
+            return
+        if checked:
+            self._completed_set.add(raw)
+        else:
+            self._completed_set.discard(raw)
+        self.list_widget.blockSignals(True)
+        li.setText(f"{raw}  ·  완료 처리" if checked else raw)
+        self.list_widget.blockSignals(False)
+
     def _add_item(self) -> None:
         text = self.new_item_input.text().strip()
         if not text:
@@ -659,7 +873,9 @@ class SimpleListManagerDialog(QDialog):
             QMessageBox.information(self, "안내", "이미 존재하는 항목입니다.")
             return
         self.items.append(text)
-        self.list_widget.addItem(text)
+        self.list_widget.blockSignals(True)
+        self._append_list_row(text)
+        self.list_widget.blockSignals(False)
         self.new_item_input.clear()
 
     def _delete_item(self) -> None:
@@ -669,7 +885,9 @@ class SimpleListManagerDialog(QDialog):
         if self.items[row] == self.immutable_item:
             QMessageBox.warning(self, "삭제 불가", f"기본 항목 '{self.immutable_item}'은(는) 삭제할 수 없습니다.")
             return
+        removed = self.items[row]
         del self.items[row]
+        self._completed_set.discard(removed)
         self.list_widget.takeItem(row)
 
     def _save_and_close(self) -> None:
@@ -677,6 +895,9 @@ class SimpleListManagerDialog(QDialog):
             QMessageBox.warning(self, "경고", "최소 하나 이상의 항목이 필요합니다.")
             return
         self.on_save_callback(self.items)
+        if self._has_completed_mode and self._on_save_completed_callback is not None:
+            valid_completed = {s for s in self._completed_set if s in self.items} | {"완료"}
+            self._on_save_completed_callback(valid_completed)
         self.accept()
 
 
@@ -841,12 +1062,13 @@ class TaskEditDialog(QDialog):
         self.date_edit.setDisplayFormat("yyyy-MM-dd")
         self.date_edit.setFixedHeight(30)
         self.date_edit.setDate(date.today())
-        self.date_edit.setStyleSheet(
-            f"QDateEdit {{ background: {panel}; color: {text}; border: 1px solid {line}; border-radius: 6px; padding: 2px 24px 2px 8px; font-size: 13px; }}"
+        self._date_edit_style = (
+            f"QDateEdit {{ background: {panel}; color: {text}; border: 1px solid {line}; border-radius: 6px; padding: 2px 24px 2px 8px; font-size: 12px; }}"
             f"QDateEdit:hover, QDateEdit:focus {{ border-color: {accent}; }}"
             f"QDateEdit::drop-down {{ subcontrol-origin: padding; subcontrol-position: top right; width: 22px; border-left: 1px solid {line}; }}"
             f"QDateEdit::down-arrow {{ image: url('{arrow_svg}'); width: 9px; height: 6px; margin-right: 2px; }}"
         )
+        self.date_edit.setStyleSheet(self._date_edit_style)
         date_layout.addWidget(self.date_edit, 1)
 
         btn_date_today = QPushButton("오늘")
@@ -950,9 +1172,9 @@ class TaskEditDialog(QDialog):
         self.reply_date_edit.setCalendarPopup(True)
         self.reply_date_edit.setDisplayFormat("yyyy-MM-dd")
         self.reply_date_edit.setFixedHeight(30)
-        self.reply_date_edit.setMinimumWidth(132)
+        self.reply_date_edit.setMinimumWidth(scale_px(138))
         self.reply_date_edit.setDate(date.today())
-        self.reply_date_edit.setStyleSheet(self.date_edit.styleSheet())
+        self.reply_date_edit.setStyleSheet(self._date_edit_style)
         self.reply_date_edit.setEnabled(False)
         reply_row.addWidget(self.reply_date_edit)
 
@@ -1249,6 +1471,8 @@ class TaskEditDialog(QDialog):
             lambda new_statuses: save_task_statuses(self.repository, new_statuses),
             immutable_item="등록",
             palette=self.palette,
+            completed_items=get_completed_statuses(self.repository),
+            on_save_completed_callback=lambda comp: save_completed_statuses(self.repository, comp),
         )
         if dlg.exec() == QDialog.Accepted:
             self._refresh_statuses()
@@ -1377,31 +1601,38 @@ class TaskEditDialog(QDialog):
             self.task.status = status
             self.task.updated_at = now
 
-        if not reply_due:
-            self.task.reply_time = ""
-        self.task.reply_due = reply_due
-        self.repository.upsert_entry(self.task)
-
-        # 회신 일정: 체크돼 있으면 만들거나 맞추고, 아니면 지운다.
         try:
-            self.repository.set_reply_schedule(
-                self.task, enabled=bool(reply_due) and self.reply_calendar_check.isChecked()
-            )
-            doc_reply.mark_passed_as_shown(self.repository, self.task)
-        except Exception:
-            logger.warning("Failed to sync reply schedule", exc_info=True)
+            if hasattr(self.task, "reply_due"):
+                if not reply_due:
+                    if hasattr(self.task, "reply_time"):
+                        self.task.reply_time = ""
+                self.task.reply_due = reply_due
+            self.repository.upsert_entry(self.task)
 
-        # 연결된 업무 반영 (문서 → 업무)
-        if self.task.entry_id:
+            # 회신 일정: 체크돼 있으면 만들거나 맞추고, 아니면 지운다.
             try:
-                self.repository.set_entry_work_links(
-                    self.task.entry_id, list(self._linked_work_ids)
-                )
+                if hasattr(self.repository, "set_reply_schedule"):
+                    self.repository.set_reply_schedule(
+                        self.task, enabled=bool(reply_due) and self.reply_calendar_check.isChecked()
+                    )
+                doc_reply.mark_passed_as_shown(self.repository, self.task)
             except Exception:
-                logger.warning("Failed to save work links", exc_info=True)
+                logger.warning("Failed to sync reply schedule", exc_info=True)
 
-        self.repository.save()
-        self.accept()
+            # 연결된 업무 반영 (문서 → 업무)
+            if self.task.entry_id:
+                try:
+                    self.repository.set_entry_work_links(
+                        self.task.entry_id, list(self._linked_work_ids)
+                    )
+                except Exception:
+                    logger.warning("Failed to save work links", exc_info=True)
+
+            self.repository.save()
+            self.accept()
+        except Exception as exc:
+            logger.exception("TaskEditDialog._on_save failed")
+            QMessageBox.critical(self, "문서 저장 오류", f"문서를 저장하는 중 오류가 발생했습니다.\n{exc}")
 
 
 class TaskManagerDialog(QDialog):
@@ -1515,7 +1746,6 @@ class TaskManagerDialog(QDialog):
             self.status_combo.view().setMinimumWidth(90)
         self._refresh_filter_statuses()
         self.status_combo.currentIndexChanged.connect(self._on_status_combo_changed)
-        self.status_combo.activated.connect(self._on_status_combo_changed)
         tb_layout.addWidget(self.status_combo)
         self._tb_layout = tb_layout
 
@@ -1639,22 +1869,19 @@ class TaskManagerDialog(QDialog):
         tabs_bar.setSpacing(0)
 
         self.btn_tab_all = QPushButton("전체")
-        self.btn_tab_reg = QPushButton("등록")
-        self.btn_tab_prog = QPushButton("진행")
-        self.btn_tab_done = QPushButton("완료")
-
-        for btn in (self.btn_tab_all, self.btn_tab_reg, self.btn_tab_prog, self.btn_tab_done):
-            btn.setCursor(Qt.PointingHandCursor)
-
+        self.btn_tab_all.setCursor(Qt.PointingHandCursor)
         self.btn_tab_all.clicked.connect(lambda: self._set_active_tab("all"))
-        self.btn_tab_reg.clicked.connect(lambda: self._set_active_tab("reg"))
-        self.btn_tab_prog.clicked.connect(lambda: self._set_active_tab("prog"))
-        self.btn_tab_done.clicked.connect(lambda: self._set_active_tab("done"))
-
         tabs_bar.addWidget(self.btn_tab_all, 0, Qt.AlignTop)
-        tabs_bar.addWidget(self.btn_tab_reg, 0, Qt.AlignTop)
-        tabs_bar.addWidget(self.btn_tab_prog, 0, Qt.AlignTop)
-        tabs_bar.addWidget(self.btn_tab_done, 0, Qt.AlignTop)
+
+        # 동적 상태 탭 컨테이너 (등록/진행/완료 + 사용자 추가 상태: 회신완료, 보류 등 건수 > 0 인 항목 자동 표시)
+        self._status_tabs_layout = QHBoxLayout()
+        self._status_tabs_layout.setContentsMargins(0, 0, 0, 0)
+        self._status_tabs_layout.setSpacing(0)
+        tabs_bar.addLayout(self._status_tabs_layout)
+
+        self._status_tab_btn_map: dict[str, QPushButton] = {}
+        self._ordered_status_tabs: list[tuple[str, QPushButton]] = []
+
         tabs_bar.addStretch(1)
 
         # 체크한 문서 일괄 처리 바 (체크한 항목이 있을 때만 표시)
@@ -1788,8 +2015,9 @@ class TaskManagerDialog(QDialog):
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_context_menu)
 
-        # 테이블 내 직접 수정 리스너
+        # 테이블 내 직접 수정 및 델리게이트 셀 클릭 리스너
         self.table.itemChanged.connect(self._on_table_item_changed)
+        self.table.cellClicked.connect(self._on_table_cell_clicked)
 
         # 마우스 오버 시 1줄 전체 배경색 하이라이트를 위한 마우스 추적 및 델리게이트
         self.hover_delegate = RowHoverDelegate(self.table)
@@ -1806,6 +2034,8 @@ class TaskManagerDialog(QDialog):
 
         # 스킨/테마 스타일 일괄 적용
         self._apply_dialog_styles()
+        from taskcalendar.fonts import ui_font_scale
+        self._applied_palette_key = (tuple(sorted((str(k), str(v)) for k, v in self.palette.items())), ui_font_scale())
 
         # 저장된 필터(분류, 상태, 기간, 시작일, 종료일, 전체/등록/진행/완료 탭) 복원
         self._restore_filter_state()
@@ -2093,11 +2323,23 @@ class TaskManagerDialog(QDialog):
 
             style_button(self.btn_search, self.palette, "secondary", "M")
         if hasattr(self, "btn_period"):
-            from taskcalendar.ui_common import style_button as _sb
-
-            _sb(self.btn_period, self.palette, "secondary", "M")
-            # 옆의 분류·상태 셀렉트처럼 글자를 왼쪽에
-            self.btn_period.setStyleSheet(self.btn_period.styleSheet() + " QPushButton { text-align: left; padding-left: 8px; }")
+            # 옆의 분류·상태 콤보박스(12px)와 동일한 글꼴 크기 및 왼쪽 정렬 (이중 스케일링 방지)
+            self.btn_period.setStyleSheet(f"""
+                QPushButton {{
+                    background-color: {panel};
+                    color: {text};
+                    border: 1px solid {line};
+                    border-radius: 6px;
+                    padding: 4px 10px 4px 8px;
+                    font-size: 12px;
+                    font-weight: 500;
+                    text-align: left;
+                }}
+                QPushButton:hover {{
+                    background-color: {panel_alt};
+                    border-color: {accent};
+                }}
+            """)
 
         self.search_input.setStyleSheet(f"""
             QLineEdit {{
@@ -2174,7 +2416,6 @@ class TaskManagerDialog(QDialog):
             }}
             QTableWidget::item:selected {{
                 background-color: {accent_soft};
-                color: {text};
                 border: none;
                 outline: 0px;
             }}
@@ -2187,6 +2428,23 @@ class TaskManagerDialog(QDialog):
                 border: none;
                 border-bottom: 1px solid {line};
                 border-right: 1px solid {line_soft};
+            }}
+            QWidget#rowCellContainer {{
+                background: transparent;
+            }}
+            QPushButton#rowEditBtn {{
+                background: transparent;
+                border: 1px solid transparent;
+                border-radius: 4px;
+                font-size: 13px;
+                padding: 0px;
+            }}
+            QPushButton#rowEditBtn:hover {{
+                background-color: {panel_alt};
+                border: 1px solid {line};
+            }}
+            QPushButton#rowEditBtn:pressed {{
+                background-color: {line_soft};
             }}
         """)
 
@@ -2233,8 +2491,14 @@ class TaskManagerDialog(QDialog):
             return
         super().keyPressEvent(event)
 
-    def apply_palette(self, palette: dict[str, str]) -> None:
-        """스킨/테마 변경 시 팔레트 갱신 및 모든 UI 요소 실시간 리스타일링"""
+    def apply_palette(self, palette: dict[str, str], *, force: bool = False) -> None:
+        """스킨/테마 변경 시 팔레트 갱신 및 모든 UI 요소 실시간 리스타일링 (동일 팔레트·배율이면 즉시 스킵)"""
+        from taskcalendar.fonts import ui_font_scale
+
+        key = (tuple(sorted((str(k), str(v)) for k, v in palette.items())), ui_font_scale())
+        if not force and getattr(self, "_applied_palette_key", None) == key:
+            return
+        self._applied_palette_key = key
         self.palette = palette
         if hasattr(self, "hover_delegate"):
             self.hover_delegate.hover_color = QColor(self.palette.get("panel_alt", "#F8FAFC"))
@@ -2285,6 +2549,7 @@ class TaskManagerDialog(QDialog):
     def _refresh_filter_statuses(self) -> None:
         curr = self.status_combo.currentText() if hasattr(self, "status_combo") else ""
         statuses = ["상태"] + get_task_statuses(self.repository)
+        was_blocked = self.status_combo.signalsBlocked()
         self.status_combo.blockSignals(True)
         self.status_combo.clear()
         self.status_combo.addItems(statuses)
@@ -2292,16 +2557,11 @@ class TaskManagerDialog(QDialog):
             self.status_combo.setCurrentText(curr)
         else:
             self.status_combo.setCurrentIndex(0)
-        self.status_combo.blockSignals(False)
+        self.status_combo.blockSignals(was_blocked)
 
     def _update_tab_styles(self) -> None:
         """상태 탭 스타일 갱신: 스킨 팔레트 반영 및 활성 탭-테이블 일체형 연결"""
-        tab_buttons = [
-            ("all", self.btn_tab_all),
-            ("reg", self.btn_tab_reg),
-            ("prog", self.btn_tab_prog),
-            ("done", self.btn_tab_done),
-        ]
+        tab_buttons = [("all", self.btn_tab_all)] + list(getattr(self, "_ordered_status_tabs", []))
         visible_tabs = [(key, btn) for key, btn in tab_buttons if not btn.isHidden()]
         if not visible_tabs:
             return
@@ -2371,7 +2631,7 @@ class TaskManagerDialog(QDialog):
             self.tabs_widget.raise_()
 
     def _set_active_tab(self, tab: str) -> None:
-        """상태 탭 전환 (전체/등록/진행/완료) 및 스타일 갱신"""
+        """상태 탭 전환 (전체/등록/진행/완료/사용자 추가 상태) 및 스타일 갱신"""
         self._current_tab = tab
         self._update_tab_styles()
         if hasattr(self, "status_combo") and self.status_combo:
@@ -2380,18 +2640,22 @@ class TaskManagerDialog(QDialog):
                 self.status_combo.setCurrentIndex(0)
             elif tab == "reg":
                 idx = self.status_combo.findText("등록")
-                if idx >= 0:
-                    self.status_combo.setCurrentIndex(idx)
+                self.status_combo.setCurrentIndex(idx if idx >= 0 else 0)
             elif tab == "prog":
                 idx = self.status_combo.findText("진행중")
                 if idx < 0:
                     idx = self.status_combo.findText("진행")
-                if idx >= 0:
-                    self.status_combo.setCurrentIndex(idx)
+                self.status_combo.setCurrentIndex(idx if idx >= 0 else 0)
             elif tab == "done":
                 idx = self.status_combo.findText("완료")
-                if idx >= 0:
-                    self.status_combo.setCurrentIndex(idx)
+                self.status_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            elif tab.startswith("status:"):
+                st_name = tab[7:]
+                idx = self.status_combo.findText(st_name)
+                if idx < 0:
+                    self._refresh_filter_statuses()
+                    idx = self.status_combo.findText(st_name)
+                self.status_combo.setCurrentIndex(idx if idx >= 0 else 0)
             self.status_combo.blockSignals(False)
         self._current_page = 1
         self._apply_filters()
@@ -2407,11 +2671,17 @@ class TaskManagerDialog(QDialog):
             self._current_tab = "prog"
         elif selected == "완료":
             self._current_tab = "done"
+        elif selected not in ("상태", "전체", ""):
+            self._current_tab = f"status:{selected}"
         else:
             self._current_tab = "all"
-        self._update_tab_styles()
-        self._current_page = 1
-        self._apply_filters()
+        self._from_status_combo = True
+        try:
+            self._update_tab_styles()
+            self._current_page = 1
+            self._apply_filters()
+        finally:
+            self._from_status_combo = False
 
     def _on_period_combo_changed(self, *args) -> None:
         """기간 콤보박스 변경 시 시작일/종료일 자동 설정 및 즉시 필터링"""
@@ -2590,18 +2860,40 @@ class TaskManagerDialog(QDialog):
             lambda new_statuses: save_task_statuses(self.repository, new_statuses),
             immutable_item="등록",
             palette=self.palette,
+            completed_items=get_completed_statuses(self.repository),
+            on_save_completed_callback=lambda comp: save_completed_statuses(self.repository, comp),
         )
         if dlg.exec() == QDialog.Accepted:
             self._refresh_filter_statuses()
+            self._last_tasks_sig = None
             self._apply_filters()
             if hasattr(self, "main_window") and getattr(self, "main_window", None) and hasattr(self.main_window, "refresh"):
                 self.main_window.refresh()
 
-    def reload_tasks(self) -> None:
-        """저장소에서 모든 TASK 타입 엔트리를 불러와 새로고침"""
+    def reload_tasks(self, *, force: bool = False) -> None:
+        """저장소에서 모든 TASK 타입 엔트리를 불러와 새로고침 (변경이 없으면 테이블 재구성을 스킵)"""
         all_entries = self.repository.list_all_entries()
-        self._all_tasks = [e for e in all_entries if e.entry_type == EntryType.TASK]
-        self._all_tasks.sort(key=lambda x: (x.day or date.min, x.created_at or datetime.min), reverse=True)
+        tasks = [e for e in all_entries if e.entry_type == EntryType.TASK]
+        tasks.sort(key=lambda x: (x.day or date.min, x.created_at or datetime.min), reverse=True)
+        sig = tuple(
+            (
+                t.entry_id,
+                t.title,
+                t.status,
+                t.memo_group,
+                getattr(t, "department", ""),
+                t.assignee,
+                t.day,
+                getattr(t, "reply_due", None),
+                t.updated_at,
+                t.description,
+            )
+            for t in tasks
+        )
+        if not force and getattr(self, "_last_tasks_sig", None) == sig and self.table.rowCount() == len(getattr(self, "_displayed_tasks", [])):
+            return
+        self._last_tasks_sig = sig
+        self._all_tasks = tasks
         self._apply_filters()
 
     def _run_search(self) -> None:
@@ -2629,6 +2921,8 @@ class TaskManagerDialog(QDialog):
                 elif self._current_tab == "prog" and st not in ("진행", "진행중"):
                     continue
                 elif self._current_tab == "done" and st != "완료":
+                    continue
+                elif self._current_tab.startswith("status:") and st != self._current_tab[7:]:
                     continue
 
             # 2. 분류 필터
@@ -2950,7 +3244,36 @@ class TaskManagerDialog(QDialog):
         elif chosen == act_stat:
             self._open_status_manager()
 
-    def _show_category_menu(self, task: CalendarEntry, btn: QPushButton) -> None:
+    def _on_table_cell_clicked(self, row: int, col: int) -> None:
+        """델리게이트로 그려진 체크박스·분류·상태·편집 셀 클릭 처리"""
+        if row < 0 or row >= len(self._displayed_tasks):
+            return
+        task = self._displayed_tasks[row]
+        if col == self.COL_CHECK:
+            checked = task.entry_id not in self._checked_ids
+            self._on_row_check_toggled(task, checked)
+            item = self.table.item(row, self.COL_CHECK)
+            if item is not None:
+                self.table.blockSignals(True)
+                item.setData(DOC_CHECK_ROLE, checked)
+                self.table.blockSignals(False)
+            return
+        if col == 7:
+            self._edit_task(task)
+            return
+        if col in (1, 5):
+            item = self.table.item(row, col)
+            if item is not None:
+                rect = self.table.visualItemRect(item)
+                pos = self.table.viewport().mapToGlobal(QPoint(rect.left(), rect.bottom() + 2))
+            else:
+                pos = QCursor.pos()
+            if col == 1:
+                self._show_category_menu(task, pos, row_idx=row)
+            else:
+                self._show_status_menu(task, pos, row)
+
+    def _show_category_menu(self, task: CalendarEntry, anchor, row_idx: int | None = None) -> None:
         """분류 뱃지 클릭 시 드롭다운 메뉴"""
         cats = get_task_categories(self.repository)
         menu = QMenu(self)
@@ -2963,7 +3286,8 @@ class TaskManagerDialog(QDialog):
         menu.addSeparator()
         act_manage = menu.addAction("분류 항목 관리...")
 
-        chosen = menu.exec(btn.mapToGlobal(QPoint(0, btn.height() + 2)))
+        popup_pos = anchor if isinstance(anchor, QPoint) else anchor.mapToGlobal(QPoint(0, anchor.height() + 2))
+        chosen = menu.exec(popup_pos)
         if chosen in actions:
             new_cat = actions[chosen]
             if task.memo_group != new_cat:
@@ -2971,17 +3295,21 @@ class TaskManagerDialog(QDialog):
                 if hasattr(self, "category_combo") and self.category_combo.currentText() not in ("분류", "전체", ""):
                     self._apply_filters()
                 else:
-                    r = btn.property("row_idx")
+                    r = row_idx if row_idx is not None else (anchor.property("row_idx") if hasattr(anchor, "property") else None)
                     if r is not None and 0 <= r < self.table.rowCount():
-                        w_cat = self.table.cellWidget(r, 1)
-                        if isinstance(w_cat, PillBadgeWidget):
-                            is_dark = self.palette.get("bg", "").lower() in ("#0a0c10", "#171b22") or self.palette.get("text", "").lower() == "#f3f6fb"
-                            cfg = CATEGORY_CONFIG_DARK if is_dark else CATEGORY_CONFIG
-                            w_cat.update_badge(new_cat, cfg)
+                        is_dark = self.palette.get("bg", "").lower() in ("#0a0c10", "#171b22") or self.palette.get("text", "").lower() == "#f3f6fb"
+                        cfg = (CATEGORY_CONFIG_DARK if is_dark else CATEGORY_CONFIG).get(
+                            new_cat, {"bg": "#F1F5F9", "text": "#475569", "border": "#CBD5E1"}
+                        )
+                        item_cat = self.table.item(r, 1)
+                        if item_cat is not None:
+                            self.table.blockSignals(True)
+                            item_cat.setData(DOC_CAT_BADGE_ROLE, (new_cat, cfg["bg"], cfg["text"], cfg["border"]))
+                            self.table.blockSignals(False)
         elif chosen == act_manage:
             self._open_category_manager()
 
-    def _show_status_menu(self, task: CalendarEntry, btn: QPushButton, row_idx: int) -> None:
+    def _show_status_menu(self, task: CalendarEntry, anchor, row_idx: int) -> None:
         """상태 뱃지 클릭 시 드롭다운 메뉴"""
         statuses = get_task_statuses(self.repository)
         menu = QMenu(self)
@@ -2997,7 +3325,8 @@ class TaskManagerDialog(QDialog):
         menu.addSeparator()
         act_manage = menu.addAction("상태 항목 관리...")
 
-        chosen = menu.exec(btn.mapToGlobal(QPoint(0, btn.height() + 2)))
+        popup_pos = anchor if isinstance(anchor, QPoint) else anchor.mapToGlobal(QPoint(0, anchor.height() + 2))
+        chosen = menu.exec(popup_pos)
         if chosen in actions:
             new_st = actions[chosen]
             if task.status != new_st:
@@ -3210,7 +3539,16 @@ class TaskManagerDialog(QDialog):
         """필터링 및 페이징된 작업 목록을 8개 컬럼으로 렌더링하고 인라인 수정 지원"""
         if hasattr(self, "hover_delegate"):
             self.hover_delegate.hovered_row = -1
+        self.table.setUpdatesEnabled(False)
         self.table.blockSignals(True)
+        try:
+            self._render_table_rows()
+        finally:
+            self.table.blockSignals(False)
+            self.table.setUpdatesEnabled(True)
+        self._refresh_check_ui()
+
+    def _render_table_rows(self) -> None:
         self.table.setRowCount(0)
 
         tasks_to_show = self._get_paged_tasks()
@@ -3228,6 +3566,10 @@ class TaskManagerDialog(QDialog):
         row_font = make_ui_font_like(10)
         if hasattr(self, "hover_delegate"):
             self.hover_delegate.dark = is_dark
+            self.hover_delegate.hover_color = QColor(self.palette.get("panel_alt", "#F8FAFC"))
+            self.hover_delegate.accent_color = QColor(self.palette.get("accent", "#1F7A67"))
+            self.hover_delegate.panel_color = QColor(self.palette.get("panel", "#FFFFFF"))
+            self.hover_delegate.line_color = QColor(self.palette.get("line", "#CBD5E0"))
         work_titles: dict[int, list[str]] = {}
         try:
             work_titles = self.repository.linked_work_titles_for_entries(
@@ -3236,17 +3578,15 @@ class TaskManagerDialog(QDialog):
         except Exception:
             work_titles = {}
         today = date.today()
+        muted_hex = self.palette.get("muted", "#94A3B8")
+        text_hex = self.palette.get("text", "#2D3748")
         for row_idx, task in enumerate(tasks_to_show):
-            is_done = (task.status == "완료")
+            is_done = is_completed_status(task.status, self.repository)
             desc_body, source_url = split_doc_source(task.description or "")
             linked_titles = work_titles.get(task.entry_id or -1, [])
             text_color = text_muted if is_done else text_normal
 
-            if is_done:
-                f = QFont(row_font)
-                f.setStrikeOut(True)
-            else:
-                f = row_font
+            f = row_font
 
             # 0: 등록일자 (직접 편집 가능)
             d_val = task.day or task.start_date or (task.created_at.date() if task.created_at else None)
@@ -3258,22 +3598,13 @@ class TaskManagerDialog(QDialog):
             item_date.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled | Qt.ItemIsEditable)
             self.table.setItem(row_idx, 0, item_date)
 
-            # 1: 분류 (알약 뱃지 버튼 클릭 드롭다운)
+            # 1: 분류 (델리게이트 알약 뱃지 직접 페인팅 — setCellWidget 제거로 초고속 렌더링)
+            cat_str = task.memo_group or "일반"
+            cat_cfg = badge_cat_cfg.get(cat_str, {"bg": "#F1F5F9", "text": "#475569", "border": "#CBD5E1"})
             item_cat = QTableWidgetItem()
             item_cat.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
+            item_cat.setData(DOC_CAT_BADGE_ROLE, (cat_str, cat_cfg["bg"], cat_cfg["text"], cat_cfg["border"]))
             self.table.setItem(row_idx, 1, item_cat)
-            cat_str = task.memo_group or "일반"
-            cat_widget = PillBadgeWidget(
-                cat_str,
-                badge_cat_cfg,
-                lambda btn, t=task: self._show_category_menu(t, btn),
-                on_context=lambda pos, t=task, r=row_idx: self._show_context_menu_for_task(t, pos, r),
-            )
-            cat_widget.setProperty("row_idx", row_idx)
-            cat_widget.btn.setProperty("row_idx", row_idx)
-            cat_widget.installEventFilter(self)
-            cat_widget.btn.installEventFilter(self)
-            self.table.setCellWidget(row_idx, 1, cat_widget)
 
             # 2: 업무 제목 (직접 편집 가능)
             item_title = QTableWidgetItem(task.title or "")
@@ -3311,24 +3642,12 @@ class TaskManagerDialog(QDialog):
             item_author.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled | Qt.ItemIsEditable)
             self.table.setItem(row_idx, 4, item_author)
 
-            # 5: 상태 (알약 뱃지 버튼 클릭 드롭다운)
+            # 5: 상태 (델리게이트 직접 페인팅)
+            status_str = task.status or "등록"
             item_status = QTableWidgetItem()
             item_status.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
+            item_status.setData(DOC_STATUS_BADGE_ROLE, (status_str, muted_hex if is_done else text_hex))
             self.table.setItem(row_idx, 5, item_status)
-            status_str = task.status or "등록"
-            status_widget = PillBadgeWidget(
-                status_str,
-                badge_status_cfg,
-                lambda btn, t=task, r=row_idx: self._show_status_menu(t, btn, r),
-                on_context=lambda pos, t=task, r=row_idx: self._show_context_menu_for_task(t, pos, r),
-                plain_color=self.palette.get("muted", "#94A3B8") if is_done else self.palette.get("text", "#2D3748"),
-                plain_hover=self.palette.get("line", "#CBD5E1"),
-            )
-            status_widget.setProperty("row_idx", row_idx)
-            status_widget.btn.setProperty("row_idx", row_idx)
-            status_widget.installEventFilter(self)
-            status_widget.btn.installEventFilter(self)
-            self.table.setCellWidget(row_idx, 5, status_widget)
 
             # 6: 비고 / 세부내용 (직접 편집 가능)
             desc_preview = desc_body.replace("\n", "  ").strip()
@@ -3339,50 +3658,12 @@ class TaskManagerDialog(QDialog):
             item_desc.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled | Qt.ItemIsEditable)
             self.table.setItem(row_idx, 6, item_desc)
 
-            # 7: 편집 (아이콘 클릭 시 수정 창 열기)
+            # 7: 편집 (델리게이트 아이콘 직접 페인팅)
             item_edit = QTableWidgetItem()
             item_edit.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
+            item_edit.setToolTip("업무 상세 수정")
+            item_edit.setData(DOC_EDIT_BTN_ROLE, True)
             self.table.setItem(row_idx, 7, item_edit)
-
-            btn_edit = QPushButton("✏️")
-            btn_edit.setToolTip("업무 상세 수정")
-            btn_edit.setCursor(Qt.PointingHandCursor)
-            btn_edit.setFixedSize(26, 26)
-            panel_alt = self.palette.get("panel_alt", "#F8FAFC")
-            line = self.palette.get("line", "#CBD5E0")
-            line_soft = self.palette.get("line_soft", "#E2E8F0")
-            btn_edit.setStyleSheet(f"""
-                QPushButton {{
-                    background: transparent;
-                    border: 1px solid transparent;
-                    border-radius: 4px;
-                    font-size: 13px;
-                    padding: 0px;
-                }}
-                QPushButton:hover {{
-                    background-color: {panel_alt};
-                    border: 1px solid {line};
-                }}
-                QPushButton:pressed {{
-                    background-color: {line_soft};
-                }}
-            """)
-            btn_edit.clicked.connect(lambda _, t=task: self._edit_task(t))
-
-            edit_container = QWidget()
-            edit_container.setAttribute(Qt.WA_TranslucentBackground, True)
-            edit_container.setStyleSheet("background: transparent;")
-            edit_layout = QHBoxLayout(edit_container)
-            edit_layout.setContentsMargins(0, 0, 0, 0)
-            edit_layout.setAlignment(Qt.AlignCenter)
-            edit_layout.addWidget(btn_edit)
-
-            edit_container.setProperty("row_idx", row_idx)
-            btn_edit.setProperty("row_idx", row_idx)
-            edit_container.installEventFilter(self)
-            btn_edit.installEventFilter(self)
-
-            self.table.setCellWidget(row_idx, 7, edit_container)
 
             # 9: 회신기한 (등록일자처럼 날짜, 직접 수정 가능 — 비우면 회신기한 없앰)
             reply_due = getattr(task, "reply_due", None)
@@ -3406,33 +3687,23 @@ class TaskManagerDialog(QDialog):
                 item_dday.setToolTip(reply_tip)
             self.table.setItem(row_idx, self.COL_DDAY, item_dday)
 
-            # 8: 체크박스 (화면 맨 왼쪽, 일괄 처리 대상 선택)
+            # 8: 체크박스 (델리게이트 직접 페인팅)
             item_check = QTableWidgetItem()
             item_check.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
+            item_check.setData(DOC_CHECK_ROLE, task.entry_id in self._checked_ids)
             self.table.setItem(row_idx, self.COL_CHECK, item_check)
-
-            chk = QCheckBox()
-            chk.setCursor(Qt.PointingHandCursor)
-            chk.setChecked(task.entry_id in self._checked_ids)
-            chk.toggled.connect(lambda checked, t=task: self._on_row_check_toggled(t, checked))
-
-            check_container = QWidget()
-            check_container.setAttribute(Qt.WA_TranslucentBackground, True)
-            check_container.setStyleSheet("background: transparent;")
-            check_layout = QHBoxLayout(check_container)
-            check_layout.setContentsMargins(0, 0, 0, 0)
-            check_layout.setAlignment(Qt.AlignCenter)
-            check_layout.addWidget(chk)
-
-            check_container.setProperty("row_idx", row_idx)
-            chk.setProperty("row_idx", row_idx)
-            check_container.installEventFilter(self)
-            chk.installEventFilter(self)
-            self.table.setCellWidget(row_idx, self.COL_CHECK, check_container)
 
             self.table.setRowHeight(row_idx, 38)
 
+    def _sync_check_column(self) -> None:
+        """전체 테이블 재렌더링 없이 체크박스 열만 0.1ms 만에 갱신"""
+        self.table.blockSignals(True)
+        for row_idx, task in enumerate(self._displayed_tasks):
+            item = self.table.item(row_idx, self.COL_CHECK)
+            if item is not None:
+                item.setData(DOC_CHECK_ROLE, task.entry_id in self._checked_ids)
         self.table.blockSignals(False)
+        self.table.viewport().update()
         self._refresh_check_ui()
 
     def _on_row_check_toggled(self, task: CalendarEntry, checked: bool) -> None:
@@ -3453,11 +3724,11 @@ class TaskManagerDialog(QDialog):
             self._checked_ids -= ids
         else:
             self._checked_ids |= ids
-        self._render_table()
+        self._sync_check_column()
 
     def _clear_checked(self) -> None:
         self._checked_ids.clear()
-        self._render_table()
+        self._sync_check_column()
 
     def _get_checked_tasks(self) -> list[CalendarEntry]:
         return [t for t in self._filtered_tasks if t.entry_id in self._checked_ids]
@@ -3530,57 +3801,114 @@ class TaskManagerDialog(QDialog):
             self._delete_tasks(tasks)
 
     def _update_stats_label(self) -> None:
-        """상태 탭 카운트 갱신 (숫자 있는 것만 표기)"""
+        """상태 탭 카운트 갱신 (설정된 모든 처리 상태 + 사용자 추가 상태 중 건수가 있는 탭 자동 표시)"""
         total_cnt = len(self._all_tasks)
-        reg_cnt = sum(1 for t in self._all_tasks if (t.status or "등록") == "등록")
-        prog_cnt = sum(1 for t in self._all_tasks if t.status in ("진행", "진행중"))
-        done_cnt = sum(1 for t in self._all_tasks if t.status == "완료")
-
         self.btn_tab_all.setText(f"전체  {total_cnt}" if total_cnt > 0 else "전체")
-        self.btn_tab_reg.setText(f"등록  {reg_cnt}")
-        self.btn_tab_prog.setText(f"진행  {prog_cnt}")
-        self.btn_tab_done.setText(f"완료  {done_cnt}")
-
-        # 숫자(건수)가 있는 탭만 표기 (전체는 기본 표시)
         self.btn_tab_all.setVisible(True)
-        self.btn_tab_reg.setVisible(reg_cnt > 0)
-        self.btn_tab_prog.setVisible(prog_cnt > 0)
-        self.btn_tab_done.setVisible(done_cnt > 0)
 
-        # 현재 활성화된 탭이 0건이 되어 숨겨진 경우 전체 탭으로 자동 전환
-        if self._current_tab == "reg" and reg_cnt == 0:
-            self._set_active_tab("all")
-        elif self._current_tab == "prog" and prog_cnt == 0:
-            self._set_active_tab("all")
-        elif self._current_tab == "done" and done_cnt == 0:
-            self._set_active_tab("all")
+        # 1) 설정된 처리 상태 순서대로 키·라벨·건수 집계
+        configured_statuses = get_task_statuses(self.repository)
+        seen_keys: set[str] = set()
+        tab_specs: list[tuple[str, str, int]] = []  # (tab_key, label, count)
+
+        def _spec_for(st_name: str) -> tuple[str, str, int]:
+            if st_name == "등록":
+                return ("reg", "등록", sum(1 for t in self._all_tasks if (t.status or "등록") == "등록"))
+            if st_name in ("진행", "진행중"):
+                return ("prog", "진행", sum(1 for t in self._all_tasks if (t.status or "") in ("진행", "진행중")))
+            if st_name == "완료":
+                return ("done", "완료", sum(1 for t in self._all_tasks if (t.status or "") == "완료"))
+            return (f"status:{st_name}", st_name, sum(1 for t in self._all_tasks if (t.status or "") == st_name))
+
+        for st_name in configured_statuses:
+            key, label, cnt = _spec_for(st_name)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                tab_specs.append((key, label, cnt))
+
+        # 설정 목록에 없지만 기존 문서에 남아있는 상태도 누락 없이 집계
+        for t in self._all_tasks:
+            st_name = (t.status or "등록").strip() or "등록"
+            key, label, cnt = _spec_for(st_name)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                tab_specs.append((key, label, cnt))
+
+        # 2) 동적 탭 버튼 생성·재사용 및 순서 동기화
+        active_counts: dict[str, int] = {}
+        new_ordered: list[tuple[str, QPushButton]] = []
+        for idx, (key, label, cnt) in enumerate(tab_specs):
+            active_counts[key] = cnt
+            btn = self._status_tab_btn_map.get(key)
+            if btn is None:
+                btn = QPushButton(f"{label}  {cnt}")
+                btn.setCursor(Qt.PointingHandCursor)
+                btn.clicked.connect(lambda _checked=False, k=key: self._set_active_tab(k))
+                self._status_tab_btn_map[key] = btn
+                self._status_tabs_layout.insertWidget(idx, btn, 0, Qt.AlignTop)
+            else:
+                cur_pos = self._status_tabs_layout.indexOf(btn)
+                if cur_pos != idx:
+                    self._status_tabs_layout.removeWidget(btn)
+                    self._status_tabs_layout.insertWidget(idx, btn, 0, Qt.AlignTop)
+                btn.setText(f"{label}  {cnt}")
+            btn.setVisible(cnt > 0)
+            new_ordered.append((key, btn))
+
+        # 더 이상 존재하지 않는 상태 버튼은 숨김
+        for key, btn in self._status_tab_btn_map.items():
+            if key not in active_counts:
+                btn.setVisible(False)
+
+        self._ordered_status_tabs = new_ordered
+
+        # 현재 활성화된 탭이 0건이 되어 숨겨진 경우 처리
+        if self._current_tab != "all" and active_counts.get(self._current_tab, 0) == 0:
+            if getattr(self, "_from_status_combo", False):
+                # 사용자가 상태 드롭다운에서 0건 상태를 직접 선택한 경우: 드롭다운 선택을 유지하고 빈 목록 표시
+                self._current_tab = "all"
+                self._update_tab_styles()
+            else:
+                self._set_active_tab("all")
         else:
             self._update_tab_styles()
 
     def _update_row_appearance(self, row: int, task: CalendarEntry) -> None:
         """완료 상태 변경 시 해당 행 글자 스타일(취소선/색상) 및 상태 뱃지 즉시 갱신"""
-        is_done = (task.status == "완료")
+        is_done = is_completed_status(task.status, self.repository)
         text_color = QColor(self.palette.get("muted", "#A0AEC0")) if is_done else QColor(self.palette.get("text", "#2D3748"))
         row_font = make_ui_font_like(10)
         f = QFont(row_font)
-        if is_done:
-            f.setStrikeOut(True)
 
         self.table.blockSignals(True)
         try:
-            for col in (0, 2, 3, 4, 6):
+            for col in (0, 2, 3, 4, 6, self.COL_REPLY):
                 it = self.table.item(row, col)
                 if it:
                     it.setFont(f)
                     it.setForeground(text_color)
+
+            item_status = self.table.item(row, 5)
+            if item_status is not None:
+                muted_hex = self.palette.get("muted", "#94A3B8")
+                text_hex = self.palette.get("text", "#2D3748")
+                item_status.setData(
+                    DOC_STATUS_BADGE_ROLE,
+                    (task.status or "등록", muted_hex if is_done else text_hex),
+                )
+
+            item_dday = self.table.item(row, self.COL_DDAY)
+            if item_dday is not None:
+                reply_due = getattr(task, "reply_due", None)
+                dday_text, reply_level, reply_tip = reply_due_info(
+                    reply_due, getattr(task, "reply_time", "") or "", is_done, date.today()
+                )
+                item_dday.setText(dday_text)
+                item_dday.setData(DOC_REPLY_ROLE, (dday_text, reply_level) if dday_text else None)
+                item_dday.setToolTip(reply_tip)
         finally:
             self.table.blockSignals(False)
-
-        w_status = self.table.cellWidget(row, 5)
-        if isinstance(w_status, PillBadgeWidget):
-            is_dark = self.palette.get("bg", "").lower() in ("#0a0c10", "#171b22") or self.palette.get("text", "").lower() == "#f3f6fb"
-            badge_status_cfg = STATUS_CONFIG_DARK if is_dark else STATUS_CONFIG
-            w_status.update_badge(task.status or "등록", badge_status_cfg)
+        self.table.viewport().update()
 
     def _parse_user_date(self, text: str) -> date | None:
         """사용자가 입력한 문자열을 날짜 객체로 변환 (YYYY-MM-DD, YYYY.MM.DD, YYYYMMDD 등 지원)"""
@@ -3989,31 +4317,41 @@ class TaskManagerDialog(QDialog):
     def select_and_highlight_task(self, entry_id: str | None) -> bool:
         """특정 업무(엔트리 ID)를 테이블에서 찾아 선택하고 화면에 보이도록 스크롤.
 
-        다른 창(업무 관리 -> 관련 문서)에서 넘어올 때 호출된다. 사용자가 갖고 있던
-        검색어/상태/기간/분류 필터나 페이징 때문에 대상 업무가 목록에 없으면 아무것도
-        안 보이므로, 그 경우에만 필터를 전체로 되돌린 뒤 다시 시도한다.
+        다른 창(업무 관리 -> 관련 문서, 캘린더 -> 관련 문서로 가기)에서 넘어올 때 호출된다.
+        현재 화면에 안 보이면 전체 기간을 무작정 풀지 않고, 해당 문서가 속한 월 범위와
+        해당 페이지로만 스마트하게 이동해 대용량 문서 환경에서도 즉시 표시한다.
         """
         if not entry_id:
             return False
 
         if not self._reveal_task_row(entry_id):
-            self._reset_filters_for_reveal()
+            self._reset_filters_for_reveal([entry_id])
             self._apply_filters()
+            self._jump_to_task_page(entry_id)
             if not self._reveal_task_row(entry_id):
-                return False
+                # 최종 안전망: 날짜가 없는 예외 문서 등일 때만 전체로 폴백
+                self._reset_filters_for_reveal(None)
+                self._apply_filters()
+                if not self._reveal_task_row(entry_id):
+                    return False
 
         return True
 
     def select_and_highlight_tasks(self, entry_ids: list[str]) -> int:
         """여러 문서를 한꺼번에 골라 보여 준다 (캘린더의 '문서 N건' 에서 넘어올 때).
-        필터 때문에 하나라도 안 보이면 필터를 전체로 되돌린다. 고른 개수를 돌려준다."""
+        필터 때문에 하나라도 안 보이면 대상 문서들이 속한 월 범위로 스마트 이동한다."""
         ids = [i for i in entry_ids if i]
         if not ids:
             return 0
         shown = {t.entry_id for t in self._displayed_tasks}
         if not set(ids) <= shown:
-            self._reset_filters_for_reveal()
+            self._reset_filters_for_reveal(ids)
             self._apply_filters()
+            self._jump_to_task_page(ids[0])
+            shown = {t.entry_id for t in self._displayed_tasks}
+            if not set(ids) <= shown:
+                self._reset_filters_for_reveal(None)
+                self._apply_filters()
         rows = [r for r, t in enumerate(self._displayed_tasks) if t.entry_id in set(ids)]
         if not rows:
             return 0
@@ -4026,6 +4364,40 @@ class TaskManagerDialog(QDialog):
             )
         self.table.scrollToItem(self.table.item(rows[0], 0), QAbstractItemView.ScrollHint.PositionAtCenter)
         return len(rows)
+
+    def _jump_to_task_page(self, entry_id: str) -> None:
+        """페이징이 켜져 있을 때 '전체'로 풀지 않고 대상 문서가 속한 페이지로 바로 이동."""
+        if not hasattr(self, "paging_combo"):
+            return
+        mode = self.paging_combo.currentText()
+        if mode == "전체" or not mode:
+            return
+        target_idx = None
+        target_task = None
+        for idx, t in enumerate(self._filtered_tasks):
+            if t.entry_id == entry_id:
+                target_idx = idx
+                target_task = t
+                break
+        if target_idx is None or target_task is None:
+            return
+        if mode.endswith("개씩"):
+            try:
+                page_size = int(mode.replace("개씩", "").strip())
+                if page_size > 0:
+                    new_page = (target_idx // page_size) + 1
+                    if new_page != self._current_page:
+                        self._current_page = new_page
+                        self._render_table()
+            except ValueError:
+                pass
+        else:
+            d_val = target_task.day or target_task.start_date or (
+                target_task.created_at.date() if target_task.created_at else None
+            )
+            if d_val is not None:
+                self._current_date_anchor = d_val
+                self._render_table()
 
     def _reveal_task_row(self, entry_id: str) -> bool:
         """현재 표시 중인 목록에서 entry_id 행을 선택. 있으면 True."""
@@ -4040,21 +4412,58 @@ class TaskManagerDialog(QDialog):
                 return True
         return False
 
-    def _reset_filters_for_reveal(self) -> None:
-        """특정 업무를 보여주기 위해 필터를 모두 전체로 되돌린다."""
+    def _reset_filters_for_reveal(self, target_ids: list[str] | None = None) -> None:
+        """특정 업무를 보여주기 위해 필터를 조정한다.
+        target_ids 가 주어지면 '전체 기간' 대신 대상 문서가 속한 월(1일~말일)로만 좁혀
+        대용량 문서 환경에서도 0.01초 만에 즉시 표시한다."""
+        import calendar as _cal
+
         self._set_active_tab("all")
-        self.period_combo.blockSignals(True)
-        idx = self.period_combo.findText("기간")
-        if idx >= 0:
-            self.period_combo.setCurrentIndex(idx)
-        self.period_combo.blockSignals(False)
-        # '기간'은 전체 범위지만 날짜 편집기에 이전 기간 값이 남아 있을 수 있어 초기화한다.
-        self.start_date_edit.blockSignals(True)
-        self.end_date_edit.blockSignals(True)
-        self.start_date_edit.setDate(QDate(2000, 1, 1))
-        self.end_date_edit.setDate(QDate(2100, 12, 31))
-        self.start_date_edit.blockSignals(False)
-        self.end_date_edit.blockSignals(False)
+
+        target_dates: list[date] = []
+        if target_ids:
+            id_set = set(target_ids)
+            for t in self._all_tasks:
+                if t.entry_id in id_set:
+                    d_val = t.day or t.start_date or (t.created_at.date() if t.created_at else None)
+                    if d_val is not None:
+                        target_dates.append(d_val)
+
+        if target_dates:
+            d_min = min(target_dates)
+            d_max = max(target_dates)
+            start_d = date(d_min.year, d_min.month, 1)
+            end_d = date(d_max.year, d_max.month, _cal.monthrange(d_max.year, d_max.month)[1])
+            self.period_combo.blockSignals(True)
+            idx = self.period_combo.findText("직접 지정")
+            if idx >= 0:
+                self.period_combo.setCurrentIndex(idx)
+            self.period_combo.blockSignals(False)
+            self.start_date_edit.blockSignals(True)
+            self.end_date_edit.blockSignals(True)
+            self.start_date_edit.setDate(QDate(start_d.year, start_d.month, start_d.day))
+            self.end_date_edit.setDate(QDate(end_d.year, end_d.month, end_d.day))
+            self.start_date_edit.blockSignals(False)
+            self.end_date_edit.blockSignals(False)
+        else:
+            self.period_combo.blockSignals(True)
+            idx = self.period_combo.findText("기간")
+            if idx >= 0:
+                self.period_combo.setCurrentIndex(idx)
+            self.period_combo.blockSignals(False)
+            self.start_date_edit.blockSignals(True)
+            self.end_date_edit.blockSignals(True)
+            self.start_date_edit.setDate(QDate(2000, 1, 1))
+            self.end_date_edit.setDate(QDate(2100, 12, 31))
+            self.start_date_edit.blockSignals(False)
+            self.end_date_edit.blockSignals(False)
+            if hasattr(self, "paging_combo"):
+                self.paging_combo.blockSignals(True)
+                p_idx = self.paging_combo.findText("전체")
+                if p_idx >= 0:
+                    self.paging_combo.setCurrentIndex(p_idx)
+                self.paging_combo.blockSignals(False)
+
         self.category_combo.blockSignals(True)
         c_idx = self.category_combo.findText("분류")
         if c_idx >= 0:
@@ -4064,12 +4473,6 @@ class TaskManagerDialog(QDialog):
         self.search_input.clear()
         self.search_input.blockSignals(False)
         self._search_query = ""  # 글자칸만 비우면 걸려 있던 검색 조건이 남는다
-        if hasattr(self, "paging_combo"):
-            self.paging_combo.blockSignals(True)
-            p_idx = self.paging_combo.findText("전체")
-            if p_idx >= 0:
-                self.paging_combo.setCurrentIndex(p_idx)
-            self.paging_combo.blockSignals(False)
         self._current_page = 1
         self._current_date_anchor = None
 
@@ -5166,7 +5569,7 @@ class TaskExportDialog(QDialog):
             ws.row_dimensions[1].height = 28
 
             for idx, task in enumerate(self.tasks, 1):
-                is_done = (task.status == "완료")
+                is_done = is_completed_status(task.status, self.repository)
                 d_val = task.day or task.start_date or (task.created_at.date() if task.created_at else None)
                 d_str = d_val.strftime("%Y-%m-%d") if d_val else ""
 

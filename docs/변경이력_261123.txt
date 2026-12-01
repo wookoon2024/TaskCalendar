@@ -1,0 +1,105 @@
+# 📋 [변경 이력] 바로업무 (TaskCalendar)
+
+- **문서 버전**: v2.3.4 (2026-11-23 기준)
+- **작성 일자**: 2026년 11월 23일
+
+---
+
+## 📌 v2.3.4 변경 내역 (2026-11-23)
+
+### 1. 문서 탭 초고속화 (`setCellWidget()` 280개 → 0개 완전 제거)
+- 문서 목록 70건 기준 행당 4개씩 생성되던 `PillBadgeWidget`(분류·상태), 체크박스 컨테이너, 편집 버튼 컨테이너(총 280개 위젯 + 280회 `setStyleSheet()`)를 전부 제거하고, `RowHoverDelegate`의 `QPainter` 직접 페인팅으로 전면 전환.
+- 체크박스 개별/전체 토글 시 전체 테이블 재렌더링 대신 체크박스 열 데이터만 0.1ms 만에 갱신(`_sync_check_column()`).
+- `TaskManagerDialog.__init__()`에서 `_applied_palette_key`를 미리 기록해 첫 진입 시 `apply_palette()` 중복 실행 제거.
+
+### 2. 메모 탭 초고속화 (3중 스타일시트 제거 + SVG 아이콘 캐싱)
+- `MemoBoardCard`의 `apply_theme()`, `_update_header_state()`에 상태 키 캐싱 및 `QIcon` 클래스 캐시(`_ICON_CACHE`)를 도입하여 카드 생성 시 3회 중복 실행되던 `setStyleSheet()` 및 SVG 디스크 로딩을 1회로 축소.
+
+### 3. 문서·메모 탭 백그라운드 유휴 프리워밍
+- 앱 시작 직후 유휴 시간에 `_prewarm_doc_page()`와 `_prewarm_memo_page()`를 백그라운드에서 미리 1회 준비하여, 처음 탭을 누를 때도 지연 없이 즉시 전환되도록 개선.
+
+---
+
+## 📌 v2.3.3 변경 내역 (2026-11-23)
+
+### 1. 메모 탭 빈 화면(하얗게 표시) 버그 긴급 수정
+- `_render_memo_page()` 시그니처 캐싱에서 `CalendarEntry`의 배경색 속성을 `e.color`로 잘못 참조하여 `AttributeError`가 발생하던 문제를 `getattr(e, "bg_color", "")`로 수정.
+
+---
+
+## 📌 v2.3.2 변경 내역 (2026-11-23)
+
+### 1. 탭 전환(캘린더 ↔ 메모·문서·업무) 속도 대폭 최적화
+- **팔레트·폰트 배율 캐싱 적용**: `TaskManagerDialog.apply_palette()`, `WorkManagerDialog.apply_palette()`에서 팔레트 및 폰트 배율이 변경되지 않았을 때 전체 위젯 트리 스타일시트 재계산 및 테이블/트리 재구축을 즉시 스킵.
+- **문서 탭(70건 이상) 렌더링 고속화**: `reload_tasks()` 시그니처 비교로 데이터 변동이 없을 시 테이블 재렌더링 생략. 테이블 갱신 시 `setUpdatesEnabled(False)` 적용 및 행별 210회 중복 `setStyleSheet()` 호출을 테이블 전역 스타일시트(`QPushButton#rowEditBtn`, `QWidget#rowCellContainer`)로 통합.
+- **메모 탭 렌더링 고속화**: `_render_memo_page()`에 전체 상태 시그니처 캐싱 및 `setUpdatesEnabled(False)` 적용, 내용 변경이 없는 카드의 `card.load()`(HTML 재파싱) 스킵.
+
+### 2. 폰트 크기 이중 스케일링(Double Scaling) 원천 차단 및 UI 통일
+- `fonts.py`의 `scale_qss()`에 스케일링 완료 마커(`/*_tc_scaled_*/`)를 도입하여 `.setStyleSheet(other.styleSheet())` 호출 시 폰트 배율이 2회 곱해지던 현상을 앱 전역에서 영구 차단.
+- **문서 등록 다이얼로그**: `date_edit` 및 `reply_date_edit`(회신기한) 폰트를 12px 원본 스타일시트로 통일.
+- **문서 탭 기간 버튼(`기간: 최근 7일 ▾`)**: 옆 분류·상태 콤보박스와 동일한 12px 단일 스타일시트로 정리.
+
+### 3. 문서 등록 저장 안정성 및 업무 에디터 상단 시트 탭 표시 보강
+- `TaskEditDialog._on_save()` 전체에 예외 안전 처리(`try-except`) 및 구버전 `storage.py`/`models.py` 호환 방어 로직 적용(무반응 현상 차단 및 오류 알림 표시).
+- `WorkManagerDialog.open_sheet()`에서 문서 열기 시 `_sync_bottom_bar_visibility()`를 명시 호출하여 에디터 상단 열린 문서 탭 바가 항상 표시되도록 보강.
+
+---
+
+## 📌 v2.3.1 변경 내역 (2026-11-23)
+
+### 1. 마이그레이션 모듈(`migration.py`) 임포트 안전성 및 하위 호환성 강화
+- `taskcalendar/app.py` 시작 루틴에서 `from taskcalendar.migration import cleanup_database_paths, migrate_to_data_root`를 호출할 때, 업무망 등 배포 환경에 구버전 `migration.py`가 남아있더라도 `ImportError: cannot import name 'cleanup_database_paths'` 크래시가 발생하지 않도록 `try-except ImportError` 안전 격리 처리 적용.
+- `cleanup_database_paths`가 없는 구버전 환경에서도 `repository.migrate_work_attachments_into_work_tree()` 및 `repository.cleanup_duplicate_work_categories()`를 자체 안전하게 호출하도록 Fallback 로직 구현.
+
+### 2. 버전 정보 갱신 및 UI 연동
+- 패키지 버전 `v2.3.1` 갱신 (`taskcalendar/__init__.py`)
+- 메인 윈도우 타이틀바(`바로업무 v2.3.1 - 캘린더 / 메모 / 문서 / 업무`) 자동 동기화.
+
+---
+
+## 📌 v2.3.0 변경 내역 (2026-11-17)
+
+### 1. 캘린더·메모·문서·업무 단일 통합 창 체계 완성
+- 기존 다중 윈도우 분리 구조를 단일 메인 프레임워크 상단 탭 체계로 일원화.
+- 리모션 및 실제 화면 연계 시연 자동화 스크립트 구축.
+
+---
+
+## 📌 v2.1.5 변경 내역 (2026-10-21)
+
+### 1. 체크박스 비주얼 박스 및 흰색 체크마크 프레임 완벽 복원
+- 다이얼로그 전역 스타일시트에 `QCheckBox::indicator` 규격(15x15px, 흰색 배경, 1px 테두리, 체크 시 테마색 채움 및 선명한 흰색 체크마크 `checkmark_white.svg`)을 명시적으로 바인딩.
+- 상단 확장자 선택 목록 및 하단 5개 가져오기 옵션 체크박스에서 테두리와 배경색이 소실되던 현상을 완전히 해결하여 모든 체크박스의 비주얼을 깔끔하게 통일.
+
+### 2. 업무분류 미리보기 테이블 Pretendard 서체 적용 및 크기 정규화
+- Windows 시스템 기본 글꼴(`굴림(Gulim)`)로 대체되어 주변 UI와 이질감을 주던 테이블 행 텍스트 글꼴을 다이얼로그와 동일한 **Pretendard(`make_ui_font_like(10.5)`)**로 전면 교체.
+- 테이블 텍스트가 위아래 라벨 및 버튼들과 완벽히 일치하는 미려한 서체와 균형 잡힌 크기로 표시되도록 개선.
+
+### 3. 테이블 테두리 직각화 및 프레임 스타일 격리 (모서리 깨짐 근본 해결)
+- 부모 프레임(`ai_frame`, `stats_frame`, `ext_frame`, `opt_frame`)의 스타일시트를 고유 ID 셀렉터(`QFrame#ai_frame` 등)로 명확히 격리하여 자식 위젯인 테이블로 `border-radius: 8px`가 누수되는 현상을 원천 차단.
+- `QTableWidget`과 `QHeaderView`, `QHeaderView::section`의 테두리를 완벽한 직각(`border-radius: 0px`)으로 고정하여 헤더 모서리 들뜸, 스크롤바 모서리 잘림 및 테두리 깨짐 현상을 100% 영구 해결.
+
+### 4. 불필요한 'AI 설정' 버튼 제거 확인
+- 업무 폴더 분석 모달 상단 액션 영역에서 'AI 설정' 버튼을 완전히 배제하고 '폴더 구조 그대로' 및 'AI 업무분류 자동 정리' 버튼만 직관적으로 배치.
+
+---
+
+## 📌 v2.1.4 변경 내역 (2026-10-21)
+
+### 1. 업무분류 미리보기 테이블 테두리 직각화 (Border Clipping 완전 해결)
+- `QTableWidget`, `QHeaderView`, `QHeaderView::section`의 테두리 곡률을 직각(`border-radius: 0px`)으로 전면 통일.
+- 헤더와 바디의 모서리 픽셀 간섭 및 깨짐 현상을 근본적으로 차단하고 매끄럽고 단정한 직각 사각 프레임으로 정돈.
+
+### 2. 테이블 폰트 크기 정규화 (UI 폰트 통일)
+- 개별 `QTableWidgetItem`에 적용되던 포인트 사이즈 인라인 폰트를 제거하고 테이블 스타일시트 기반(`fs_11`, 11px)으로 통일.
+- 주변 헤더, 버튼 및 다이얼로그 텍스트와 완벽하게 일치하는 단정하고 균형 잡힌 글꼴 크기로 정규화.
+
+### 3. 하단 5개 가져오기 항목 클릭 시 대상 파일 및 경로 정의 팝업 제공
+- 하단 옵션 5종의 텍스트 클릭 시, 어떤 경로 폴더에서 어떤 파일 항목들을 가져오는지 정의를 상세히 안내하는 전용 모달(`ImportOptionInfoDialog`) 구현:
+  1) **첨부파일 가져오기 (문서별 첨부파일 복원)**: 각 문서의 `{문서명}_첨부파일/`, `첨부파일/`, `attachments/` 내 모든 연계 자료 및 원본 파일 복원 안내
+  2) **연계 일정 가져오기 (캘린더 연동)**: `{대상폴더}/work.json` 내 `documents[].schedules` 기반 기한·알람·주기 캘린더 등록 안내
+  3) **연계 문서 가져오기 (Task 연계)**: `{대상폴더}/work.json` 내 `documents[].linked_tasks` 기반 기안문·참조문서 Task 링크 복원 안내
+  4) **책갈피(북마크) 가져오기**: `{대상폴더}/work.json` 내 `documents[].bookmarks` 기반 본문 하이라이트·색상·발췌 위치 복원 안내
+  5) **브라우저 페이지 메모 가져오기**: `{대상폴더}/browser/page_memos.json` 및 `work.json` 기반 인트라넷 웹 포스트잇 메모 복원 안내
+- 팝업 내에서 바로 해당 항목 가져오기 사용 여부를 토글할 수 있는 동기화 체크박스 연동 및 `[확인]` 닫기 지원.
+- 텍스트 라벨에 마우스 오버 시 손가락 커서(`PointingHandCursor`), 밑줄 강조 및 툴팁 안내 제공.

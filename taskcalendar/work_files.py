@@ -584,12 +584,7 @@ def move_sheet_files(grp_old, old_cat, grp_new, new_cat, title):
                     moves.append((src, dest))
                 except Exception:
                     pass
-        # 이전 분류 폴더가 비어 있으면 상위로 정리
-        try:
-            grp_work_root = work_root() / sanitize_component(str(grp_old), "1")
-            prune_empty_parent_dirs(old_dir, grp_work_root)
-        except Exception:
-            pass
+        # 업무 문서를 옮긴 뒤에도 기존 업무 분류 폴더(빈 폴더)는 그대로 유지한다.
 
     old_att = attach_dir(grp_old, old_cat, title)
     if old_att.is_dir():
@@ -722,7 +717,14 @@ def rename_sheet_file(group: str | int, category: str, old_title: str, new_title
     f = find_sheet_file(group, category, old_title)
     if not f:
         return None
-    new = unique_path(category_dir(group, category) / f"{sheet_file_stem(new_title)}{f.suffix}")
+    target = category_dir(group, category) / f"{sheet_file_stem(new_title)}{f.suffix}"
+    try:
+        if target.resolve() == f.resolve():
+            return f
+    except Exception:
+        if str(target).lower() == str(f).lower():
+            return f
+    new = unique_path(target)
     if new.resolve() != f.resolve():
         try:
             f.rename(new)
@@ -758,13 +760,9 @@ def delete_sheet_file(group: str | int, category: str, title: str) -> bool:
         try:
             f.unlink()
             deleted = True
-            # 본문 파일 삭제 후 해당 분류 폴더가 비어 있으면 상위로 정리
-            prune_empty_parent_dirs(f.parent, grp_work_root)
+            # 업무 문서를 삭제해도 사용자가 만든 업무 분류 폴더는 그대로 유지한다.
         except Exception:
             pass
-    elif cat_dir.is_dir():
-        # 혹시 본문이 폴더 형태였거나 파일이 이미 지워졌더라도 빈 부모 정리
-        prune_empty_parent_dirs(cat_dir, grp_work_root)
 
     # 첨부 디렉토리(work/attach/<그룹>/<분류>/<업무명>) 및 동일 이름 폴더 삭제
     att_root = work_root() / ATTACH_ROOT / grp_str
@@ -848,16 +846,18 @@ def reveal_in_explorer(path: Path | str) -> bool:
 
 
 def build_empty_hwpx(title: str = "새 업무") -> bytes:
-    """한글(HWP) 및 웹 에디터 호환용 표준 빈 HWPX 바이너리를 즉시 생성한다."""
+    """한글(HWP) 및 웹 에디터 호환용 표준 빈 HWPX 바이너리를 즉시 생성한다 (기본 글꼴: Pretendard 12pt)."""
+    import html
     import io
     from taskcalendar.korean_report_hwpx.engine import blank
 
-    hdr = blank.header_xml()
+    hdr = blank.header_xml(base_font="Pretendard", base_height=1200)
     sec_p = blank.sec_pr({})
     t = (title or "새 업무").strip()
+    t_esc = html.escape(t)
     first_p = (
         f'<hp:p id="0" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0">'
-        f'<hp:run charPrIDRef="0">{sec_p}<hp:t>{t}</hp:t></hp:run></hp:p>'
+        f'<hp:run charPrIDRef="0">{sec_p}<hp:t>{t_esc}</hp:t></hp:run></hp:p>'
     )
     sec = blank.section_xml([first_p])
     buf = io.BytesIO()

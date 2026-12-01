@@ -117,15 +117,15 @@ def default_shortcut() -> str:
 
 
 def default_memo_shortcut() -> str:
-    return "F4"
+    return "Ctrl+Shift+A"
 
 
 def default_work_shortcut() -> str:
-    return "F6"
+    return "Ctrl+Shift+C"
 
 
 def default_doc_shortcut() -> str:
-    return "F5"
+    return "Ctrl+Shift+B"
 
 
 def normalize_shortcut(shortcut: str) -> str:
@@ -228,48 +228,35 @@ def _read_startup_registry_value() -> str | None:
 
 
 def is_startup_enabled() -> bool:
-    if _read_startup_registry_value():
-        return True
-    return _startup_script_path().exists()
+    return bool(_read_startup_registry_value())
+
+
+def _remove_legacy_startup_script() -> None:
+    """예전 버전이 만들던 시작프로그램 폴더의 TaskCalendar.cmd 를 지운다 (지금은 만들지 않음)."""
+    try:
+        script = _startup_script_path()
+        if script.exists():
+            script.unlink()
+    except OSError:
+        pass
 
 
 def set_startup_enabled(enabled: bool) -> bool:
-    desired_command = get_startup_command()
-    existing_registry_value = _read_startup_registry_value()
-    startup_script = _startup_script_path()
+    """윈도우 시작 시 자동 실행(HKCU ...\\Run). 사용자가 켜거나 끈 경우에만 호출한다.
+    레지스트리에 쓸 수 없으면 다른 우회 방법(시작 폴더 배치파일 등)은 쓰지 않고 False 를 돌려준다."""
+    _remove_legacy_startup_script()
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
             if enabled:
-                winreg.SetValueEx(key, RUN_VALUE_NAME, 0, winreg.REG_SZ, desired_command)
-                if startup_script.exists():
-                    startup_script.unlink()
+                winreg.SetValueEx(key, RUN_VALUE_NAME, 0, winreg.REG_SZ, get_startup_command())
             else:
                 try:
                     winreg.DeleteValue(key, RUN_VALUE_NAME)
                 except FileNotFoundError:
                     pass
-                if startup_script.exists():
-                    startup_script.unlink()
         return True
-    except PermissionError:
-        logger.warning("registry startup setting is not writable, falling back to startup folder")
     except OSError:
         logger.exception("failed to update startup setting")
-
-    try:
-        startup_script.parent.mkdir(parents=True, exist_ok=True)
-        if enabled:
-            if existing_registry_value:
-                return True
-            startup_script.write_text(f"@echo off\nstart \"\" {desired_command}\n", encoding="utf-8")
-        else:
-            if existing_registry_value:
-                return False
-            if startup_script.exists():
-                startup_script.unlink()
-        return True
-    except OSError:
-        logger.exception("failed to update startup startup-folder shortcut")
         return False
 
 
@@ -385,88 +372,34 @@ def unregister_protocol_handler() -> bool:
         return False
 
 
-def register_explorer_context_menus() -> bool:
-    """
-    Windows 탐색기 우클릭 컨텍스트 메뉴 등록 (HKCU 레지스트리):
-    1. 모든 파일(*) 우클릭 시:
-       - "📋 TaskCalendar 업무로 등록"
-       - "📎 TaskCalendar 업무 첨부파일로 등록"
-    2. 모든 폴더(Directory) 우클릭 시:
-       - "📋 TaskCalendar 업무로 등록" (폴더 및 하위 구조를 업무분류/문서로 일괄 등록)
-       - "📎 TaskCalendar 업무 첨부파일로 등록" (폴더 채로 첨부파일 보관)
-    """
+_WIN11_CLASSIC_CLSID = r"Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}"
+
+
+def is_win11_classic_menu_on() -> bool:
+    """윈도우 11 우클릭 메뉴가 예전(전체 메뉴) 방식으로 설정되어 있는지 (바로업무·반디집 등 누가 켰든)."""
     try:
-        exe_path = sys.executable if getattr(sys, "frozen", False) else None
-        if not exe_path:
-            main_path = Path(__file__).resolve().parent.parent / "main.py"
-            gui_python = Path(sys.executable).with_name("pythonw.exe")
-            executable = gui_python if gui_python.exists() else Path(sys.executable)
-            cmd_import = f'"{executable}" "{main_path}" "--import-work" "%1"'
-            cmd_attach = f'"{executable}" "{main_path}" "--attach-work" "%1"'
-            cmd_import_folder = f'"{executable}" "{main_path}" "--import-work-folder" "%1"'
-            cmd_attach_folder = f'"{executable}" "{main_path}" "--attach-work-folder" "%1"'
-        else:
-            cmd_import = f'"{exe_path}" "--import-work" "%1"'
-            cmd_attach = f'"{exe_path}" "--attach-work" "%1"'
-            cmd_import_folder = f'"{exe_path}" "--import-work-folder" "%1"'
-            cmd_attach_folder = f'"{exe_path}" "--attach-work-folder" "%1"'
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _WIN11_CLASSIC_CLSID + r"\InprocServer32", 0, winreg.KEY_READ):
+            return True
+    except OSError:
+        return False
 
-        ico_path = asset_path("app_icon.ico")
-        if not ico_path.exists():
-            ico_path = asset_path("app_icon.png")
-        icon_str = f"{exe_path},0" if exe_path else str(ico_path.resolve())
 
-        # 0. 구버전 분리 키 정리
-        unregister_explorer_context_menus()
-
-        # Windows 11에서 "추가 옵션 표시" 없이 우클릭 시 즉시 메뉴가 표시되도록 등록
-        try:
-            win11_key = r"Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32"
-            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, win11_key, 0, winreg.KEY_SET_VALUE) as key:
+def set_win11_classic_menu(enabled: bool) -> bool:
+    """윈도우 11 우클릭 메뉴 방식 키를 만들거나(True) 지운다(False). 모든 프로그램의 우클릭 메뉴에 영향.
+    지금은 탐색기 우클릭 기능을 없앴으므로, 예전에 바로업무가 켰다고 기록된 경우 되돌리는 데에만 쓴다."""
+    try:
+        if enabled:
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _WIN11_CLASSIC_CLSID + r"\InprocServer32", 0, winreg.KEY_SET_VALUE) as key:
                 winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "")
-        except Exception:
-            pass
-
-        # 1. 파일 우클릭: "바로업무 업무로 등록" (*\shell\TaskCalendar.1.WorkDoc)
-        key_doc = r"Software\Classes\*\shell\TaskCalendar.1.WorkDoc"
-        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key_doc, 0, winreg.KEY_SET_VALUE) as key:
-            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "바로업무 업무로 등록")
-            if icon_str:
-                winreg.SetValueEx(key, "Icon", 0, winreg.REG_SZ, icon_str)
-        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key_doc + r"\command", 0, winreg.KEY_SET_VALUE) as key:
-            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, cmd_import)
-
-        # 2. 파일 우클릭: "바로업무 첨부파일로 등록" (*\shell\TaskCalendar.2.WorkAttach)
-        key_attach = r"Software\Classes\*\shell\TaskCalendar.2.WorkAttach"
-        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key_attach, 0, winreg.KEY_SET_VALUE) as key:
-            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "바로업무 첨부파일로 등록")
-            if icon_str:
-                winreg.SetValueEx(key, "Icon", 0, winreg.REG_SZ, icon_str)
-        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key_attach + r"\command", 0, winreg.KEY_SET_VALUE) as key:
-            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, cmd_attach)
-
-        # 3. 폴더 우클릭: "바로업무 업무로 등록" (Directory\shell\TaskCalendar.1.WorkFolder)
-        key_f_doc = r"Software\Classes\Directory\shell\TaskCalendar.1.WorkFolder"
-        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key_f_doc, 0, winreg.KEY_SET_VALUE) as key:
-            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "바로업무 업무로 등록")
-            if icon_str:
-                winreg.SetValueEx(key, "Icon", 0, winreg.REG_SZ, icon_str)
-        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key_f_doc + r"\command", 0, winreg.KEY_SET_VALUE) as key:
-            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, cmd_import_folder)
-
-        # 4. 폴더 우클릭: "바로업무 첨부파일로 등록" (Directory\shell\TaskCalendar.2.AttachFolder)
-        key_f_attach = r"Software\Classes\Directory\shell\TaskCalendar.2.AttachFolder"
-        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key_f_attach, 0, winreg.KEY_SET_VALUE) as key:
-            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "바로업무 첨부파일로 등록")
-            if icon_str:
-                winreg.SetValueEx(key, "Icon", 0, winreg.REG_SZ, icon_str)
-        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key_f_attach + r"\command", 0, winreg.KEY_SET_VALUE) as key:
-            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, cmd_attach_folder)
-
-        logger.info("[register_explorer_context_menus] Registered Windows Explorer context menus successfully with app icon")
+        else:
+            for sub_key in (_WIN11_CLASSIC_CLSID + r"\InprocServer32", _WIN11_CLASSIC_CLSID):
+                try:
+                    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub_key)
+                except FileNotFoundError:
+                    pass
         return True
-    except Exception:
-        logger.exception("Failed to register Windows Explorer context menus")
+    except OSError:
+        logger.exception("failed to change Windows 11 context menu style")
         return False
 
 
@@ -553,9 +486,9 @@ def force_window_to_foreground(hwnd: int) -> None:
         if fg_thread_id and fg_thread_id != cur_thread_id:
             attached = bool(user32.AttachThreadInput(cur_thread_id, fg_thread_id, True))
 
-        # 3. Simulate Alt key press to bypass foreground restrictions
-        user32.keybd_event(0x12, 0, 0, 0)
-        user32.keybd_event(0x12, 0, 2, 0)
+        # 3. (예전에는 Alt 키 입력을 흉내 내 포커스 제한을 우회했지만, 키 입력 흉내는 보안 장비에
+        #    의심 행위로 탐지될 수 있어 쓰지 않는다. 다른 인스턴스·브라우저에서 넘어올 때는
+        #    보내는 쪽이 AllowSetForegroundWindow 로 권한을 넘겨주므로 그대로 앞으로 올 수 있다.)
 
         # 4. Z-order toggle: Set HWND_TOPMOST then HWND_NOTOPMOST (use c_void_p for 64-bit HWND)
         HWND_TOPMOST = ctypes.c_void_p(-1)

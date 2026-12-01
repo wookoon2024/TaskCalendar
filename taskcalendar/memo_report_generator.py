@@ -66,36 +66,6 @@ class _NoBarListSelectionDelegate(QStyledItemDelegate):
         super().paint(painter, opt, index)
 
 
-class _LawSearchWorker(QThread):
-    finished_laws = Signal(list)
-
-    def __init__(self, keyword: str, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._keyword = keyword.strip()
-
-    def run(self) -> None:
-        if not self._keyword:
-            self.finished_laws.emit([])
-            return
-        try:
-            from taskcalendar.law_reference import search_laws
-
-            results = search_laws(self._keyword, limit=10)
-            items = []
-            for r in results:
-                items.append({
-                    "name": r.name,
-                    "type": r.law_kind or "법령",
-                    "ministry": r.office or "-",
-                    "enforce_date": r.enforce_date or "",
-                    "law_no": r.mst or "",
-                    "url": getattr(r, "url", ""),
-                })
-            self.finished_laws.emit(items)
-        except Exception as e:
-            logger.warning("Law search error: %s", e)
-            self.finished_laws.emit([])
-
 
 class _LawSelectionDialog(QDialog):
     """검색된 관련 법령 목록에서 보고서에 표로 삽입할 법령을 직접 선택하는 다이얼로그"""
@@ -745,8 +715,6 @@ class MemoToReportDialog(QDialog):
         self._on_document_created = on_document_created
 
         self._law_items: list[dict[str, Any]] = []
-        self._law_worker: _LawSearchWorker | None = None
-        self._ai_worker: Any = None
 
         self.generated_hwpx_bytes: bytes | None = None
         self.generated_plain_text: str = ""
@@ -978,16 +946,9 @@ class MemoToReportDialog(QDialog):
         self.btn_build_local = QPushButton("메모 원문으로 생성")
         self.btn_build_local.setFixedHeight(btn_h)
         self.btn_build_local.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_build_local.setStyleSheet(self._sub_btn_style(accent_border=True))
+        self.btn_build_local.setStyleSheet(self._primary_btn_style())
         self.btn_build_local.clicked.connect(self._on_generate_local)
         bottom_lay.addWidget(self.btn_build_local)
-
-        self.btn_build_ai = QPushButton("AI 보고서 구성 생성")
-        self.btn_build_ai.setFixedHeight(btn_h)
-        self.btn_build_ai.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_build_ai.setStyleSheet(self._primary_btn_style())
-        self.btn_build_ai.clicked.connect(self._on_generate_ai)
-        bottom_lay.addWidget(self.btn_build_ai)
 
         self.btn_close = QPushButton("닫기")
         self.btn_close.setFixedHeight(btn_h)
@@ -1169,7 +1130,6 @@ class MemoToReportDialog(QDialog):
             self.status_lbl.setText("• 제목이나 메모 내용을 입력하세요")
             return
         self.btn_build_local.setEnabled(False)
-        self.btn_build_ai.setEnabled(False)
         self.btn_build_local.setText("보고서 생성 중...")
         self.status_lbl.setText("• 메모 원문 기반으로 HWPX 보고서를 생성하고 있습니다...")
         QApplication.processEvents()
@@ -1186,140 +1146,4 @@ class MemoToReportDialog(QDialog):
             self._finalize_generation(structure, save_only=False)
         finally:
             self.btn_build_local.setEnabled(True)
-            self.btn_build_ai.setEnabled(True)
             self.btn_build_local.setText("메모 원문으로 생성")
-
-    def _on_generate_ai(self) -> None:
-        title, memo_text, doc_type, style, report_kind, ministry, dept, date_str = self._collect_options()
-        if not title and not memo_text:
-            self.status_lbl.setText("• 제목이나 메모 내용을 입력하세요")
-            return
-
-        try:
-            from taskcalendar.ai_assistant import AIChatWorker, AIConfigManager
-            from taskcalendar.work_smart_tools import get_ai_connection_status
-
-            status = get_ai_connection_status()
-            cfg = {**AIConfigManager.load(force_reload=True), "stream": False}
-        except Exception:
-            status = {"connected": False}
-            cfg = {}
-
-        if not status.get("connected"):
-            reply = QMessageBox.question(
-                self,
-                "AI 미연결 안내",
-                "현재 연결된 AI가 없습니다.\n메모 원문 변환 방식으로 즉시 HWPX 문서를 생성할까요?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            )
-            if reply == QMessageBox.StandardButton.Yes:
-                self._on_generate_local()
-            return
-
-        laws = self._ensure_laws_if_checked()
-        messages = build_ai_memo_prompt(
-            title,
-            memo_text,
-            doc_type=doc_type,
-            style=style,
-            report_kind=report_kind,
-            ministry=ministry,
-            dept=dept,
-            date_str=date_str,
-            law_items=laws,
-        )
-
-        self.btn_build_ai.setEnabled(False)
-        self.btn_build_local.setEnabled(False)
-        self.btn_build_ai.setText("AI 보고서 생성 중...")
-        self.status_lbl.setText("• 연결된 AI가 보고서(HWPX)를 구성하고 있습니다 (약 5~10초 소요)...")
-        QApplication.processEvents()
-
-        # 화면 중앙 진행 상태 팝업 다이얼로그 표시
-        self._progress_dlg = _AIProgressDialog(self, title="AI 보고서 작성", palette=self._palette)
-
-        def _on_cancel_ai():
-            if self._ai_worker and self._ai_worker.isRunning():
-                try:
-                    self._ai_worker.stop()
-                except Exception:
-                    pass
-            self.btn_build_ai.setEnabled(True)
-            self.btn_build_local.setEnabled(True)
-            self.btn_build_ai.setText("AI 보고서 구성 생성")
-            self.status_lbl.setText("• AI 보고서 작성이 취소되었습니다.")
-
-        self._progress_dlg.btn_cancel.clicked.connect(_on_cancel_ai)
-        self._progress_dlg.show()
-        QApplication.processEvents()
-
-        self._ai_worker = AIChatWorker(cfg, messages, self)
-        self._ai_worker.finished_ok.connect(
-            lambda resp: self._on_ai_finished(resp, title, memo_text, doc_type, dept, date_str, laws)
-        )
-        self._ai_worker.error_occurred.connect(
-            lambda err: self._on_ai_error(err, title, memo_text, doc_type, dept, date_str, laws)
-        )
-        self._ai_worker.start()
-
-    def _on_ai_finished(
-        self,
-        response_text: str,
-        title: str,
-        memo_text: str,
-        doc_type: str,
-        dept: str,
-        date_str: str,
-        laws: list[dict[str, Any]],
-    ) -> None:
-        if hasattr(self, "_progress_dlg") and self._progress_dlg:
-            if self._progress_dlg.is_cancelled():
-                return
-            self._progress_dlg.close()
-
-        self.btn_build_ai.setEnabled(True)
-        self.btn_build_local.setEnabled(True)
-        self.btn_build_ai.setText("AI 보고서 구성 생성")
-        self.status_lbl.setText("• AI 보고서 구조화 완료! HWPX 문서를 생성합니다...")
-        QApplication.processEvents()
-        structure = parse_ai_structure_json(
-            response_text,
-            title,
-            memo_text,
-            doc_type=doc_type,
-            dept=dept,
-            date_str=date_str,
-            law_items=laws,
-        )
-        self._finalize_generation(structure, save_only=False)
-
-    def _on_ai_error(
-        self,
-        err_msg: str,
-        title: str,
-        memo_text: str,
-        doc_type: str,
-        dept: str,
-        date_str: str,
-        laws: list[dict[str, Any]],
-    ) -> None:
-        if hasattr(self, "_progress_dlg") and self._progress_dlg:
-            if self._progress_dlg.is_cancelled():
-                return
-            self._progress_dlg.close()
-
-        self.btn_build_ai.setEnabled(True)
-        self.btn_build_local.setEnabled(True)
-        self.btn_build_ai.setText("AI 보고서 구성 생성")
-        logger.warning("AI report structuring failed (%s), using local parser.", err_msg)
-        self.status_lbl.setText("• AI 응답 지연/오류로 로컬 엔진을 통해 보고서를 생성합니다...")
-        QApplication.processEvents()
-        structure = memo_to_structure_local(
-            title,
-            memo_text,
-            doc_type=doc_type,
-            dept=dept,
-            date_str=date_str,
-            law_items=laws,
-        )
-        self._finalize_generation(structure, save_only=False)

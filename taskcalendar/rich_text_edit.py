@@ -638,36 +638,11 @@ class RichTextEdit(QTextEdit):
                 memo_all_act = menu.addAction("플로팅 메모 전체 설정...")
                 memo_all_act.triggered.connect(lambda: parent_dlg._show_memo_context_menu(event.globalPosition().toPoint()))
 
-            # AI 도우미 메뉴 추가
-            self._add_ai_menu(menu)
             menu.exec(event.globalPosition().toPoint())
             return
 
         menu = self.createStandardContextMenu()
-        menu.addSeparator()
-        self._add_ai_menu(menu)
         menu.exec(event.globalPosition().toPoint())
-
-    def _add_ai_menu(self, menu) -> None:
-        selected = self.textCursor().selectedText().strip()
-        ai_menu = menu.addMenu("AI 작성 도우미")
-        ai_menu.setStyleSheet(menu.styleSheet())
-
-        act_gongmun = ai_menu.addAction("공문서 개조식 다듬기")
-        act_gongmun.triggered.connect(lambda: self._open_ai_preset("gongmun"))
-
-        act_summary = ai_menu.addAction("3줄 핵심 요약")
-        act_summary.triggered.connect(lambda: self._open_ai_preset("summary"))
-
-        act_law = ai_menu.addAction("관련 법령·규정 검토")
-        act_law.triggered.connect(lambda: self._open_ai_preset("law"))
-
-        act_refine = ai_menu.addAction("쉬운 공공언어로 순화")
-        act_refine.triggered.connect(lambda: self._open_ai_preset("refine"))
-
-        ai_menu.addSeparator()
-        act_chat = ai_menu.addAction("자유 질문 / 대화하기")
-        act_chat.triggered.connect(self._open_ai_chat)
 
     def insert_text_at_cursor(self, text: str) -> None:
         """현재 에디터 커서 위치에 텍스트 삽입"""
@@ -680,36 +655,3 @@ class RichTextEdit(QTextEdit):
             cursor.insertText(text)
         else:
             self.insertPlainText(text)
-
-    def _open_ai_preset(self, preset: str) -> None:
-        try:
-            from taskcalendar.ai_assistant import AIChatDialog
-            selected = self.textCursor().selectedText().strip()
-            # 줄바꿈 복원 (Qt selection u2029)
-            selected = selected.replace("\u2029", "\n")
-            dlg = AIChatDialog(
-                parent_editor=self,
-                selected_text=selected,
-                preset=preset,
-            )
-            dlg.show()
-        except Exception:
-            pass
-
-    def _open_ai_chat(self) -> None:
-        try:
-            from taskcalendar.ai_assistant import AIChatDialog
-            selected = self.textCursor().selectedText().strip().replace("\u2029", "\n")
-            dlg = AIChatDialog(parent_editor=self, selected_text=selected)
-            dlg.show()
-        except Exception:
-            pass
-
-    def _open_ai_analyze(self) -> None:
-        try:
-            from taskcalendar.ai_assistant import AIAnalyzeDialog
-            text = self.toPlainText()
-            dlg = AIAnalyzeDialog(parent_editor=self, doc_text=text)
-            dlg.show()
-        except Exception:
-            pass

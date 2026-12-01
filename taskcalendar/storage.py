@@ -990,12 +990,46 @@ class EncryptedRepository:
             else:
                 self._log_diagnostic("load_no_usable_candidate", "no_candidate_error")
 
-    def save(self) -> None:
-        # deferred() 블록 안에서는 실제 저장을 미루고, 블록 종료 시 한 번만 쓴다.
-        if getattr(self, "_save_deferred", False):
+    def _ensure_save_worker(self) -> None:
+        if getattr(self, "_save_worker_started", False):
             return
-        self.connection.commit()
-        encrypted = protect_bytes(self.connection.serialize())
+        self._save_lock = threading.Lock()
+        self._save_event = threading.Event()
+        self._save_idle_event = threading.Event()
+        self._save_idle_event.set()
+        self._pending_save_payload: tuple[bytes, int] | None = None
+        self._save_worker_started = True
+        t = threading.Thread(target=self._save_worker_loop, name="TaskCalendarDBSaver", daemon=True)
+        t.start()
+        self._save_worker_thread = t
+        import atexit
+        atexit.register(self.flush_pending_save)
+
+    def _save_worker_loop(self) -> None:
+        while True:
+            self._save_event.wait()
+            while True:
+                with self._save_lock:
+                    payload = self._pending_save_payload
+                    self._pending_save_payload = None
+                    if payload is None:
+                        self._save_event.clear()
+                        self._save_idle_event.set()
+                        break
+                raw_bytes, entry_count = payload
+                try:
+                    self._write_serialized_snapshot(raw_bytes, entry_count)
+                except Exception:
+                    logger.exception("Background repository.save failed for %s", self.db_path)
+
+    def flush_pending_save(self, timeout: float = 10.0) -> None:
+        """백그라운드 DB 저장이 진행 중이면 완료될 때까지 대기한다."""
+        idle = getattr(self, "_save_idle_event", None)
+        if idle is not None:
+            idle.wait(timeout=timeout)
+
+    def _write_serialized_snapshot(self, raw_bytes: bytes, entry_count: int) -> None:
+        encrypted = protect_bytes(raw_bytes)
         if getattr(self, "_load_failed", False):
             # Guard against data destruction: if an existing database failed decryption,
             # do NOT overwrite it with empty memory state!
@@ -1045,10 +1079,6 @@ class EncryptedRepository:
             )
             logger.error("repository.save failed for %s: %s", self.db_path, last_exc)
             raise last_exc
-        try:
-            entry_count = self.connection.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
-        except Exception:
-            entry_count = -1
         # Log only when the entry count changes: that is exactly when new data
         # (or a deletion) must reach the file, so a missing entry is visible here.
         if entry_count != getattr(self, "_last_logged_entry_count", None):
@@ -1060,9 +1090,30 @@ class EncryptedRepository:
                 self.db_path,
             )
 
+    def save(self, *, sync: bool = False) -> None:
+        # deferred() 블록 안에서는 실제 저장을 미루고, 블록 종료 시 한 번만 쓴다.
+        if getattr(self, "_save_deferred", False):
+            return
+        self.connection.commit()
+        raw_bytes = self.connection.serialize()
+        try:
+            entry_count = self.connection.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
+        except Exception:
+            entry_count = -1
+        if sync:
+            self.flush_pending_save()
+            self._write_serialized_snapshot(raw_bytes, entry_count)
+            return
+        self._ensure_save_worker()
+        with self._save_lock:
+            self._pending_save_payload = (raw_bytes, entry_count)
+            self._save_idle_event.clear()
+            self._save_event.set()
+
     def write_exit_backup(self, reason: str) -> None:
         """프로그램 종료·윈도우 종료 시 현재 DB 를 backups/exit_YYYYmmdd_HHMMSS.db.enc 로 남긴다 (최근 10개 유지).
         다음 실행 때 DB 와 .bak 이 모두 손상돼 있으면 이 파일로 복구된다."""
+        self.flush_pending_save()
         if getattr(self, "_load_failed", False):
             return
         try:
@@ -1270,11 +1321,12 @@ class EncryptedRepository:
 
     def get_ai_config(self) -> dict[str, Any]:
         """DB의 settings 테이블에서 암호화된 AI API 연동 설정을 복호화하여 로드"""
-        provider = self.get_setting("ai_provider", "commandcode")
-        endpoint = self.get_setting("ai_endpoint", "https://api.commandcode.ai/provider/v1/chat/completions")
+        provider = self.get_setting("ai_provider", "clova_gov")
+        endpoint = self.get_setting("ai_endpoint", "https://api.clovastudio.go.kr/api/v1/chat/completions")
         enc_key = self.get_setting("ai_api_key_enc", "")
         api_key = decrypt_secret(enc_key)
-        model = self.get_setting("ai_model", "gpt-5.6-sol")
+        model = self.get_setting("ai_model", "")  # 모델명은 사용자가 직접 입력
+        external_ack = self.get_setting("ai_external_ack", "")
         ssl_verify_str = self.get_setting("ai_ssl_verify", "1")
         timeout_str = self.get_setting("ai_timeout_sec", "35")
         stream_str = self.get_setting("ai_stream", "1")
@@ -1292,6 +1344,7 @@ class EncryptedRepository:
             "ssl_verify": ssl_verify_str == "1",
             "timeout_sec": timeout_sec,
             "stream": stream_str == "1",
+            "external_ack": external_ack,  # 사용자가 주의사항에 동의한 외부 API 주소
         }
 
     def save_ai_config(self, cfg: dict[str, Any]) -> None:
@@ -1312,6 +1365,8 @@ class EncryptedRepository:
             self.set_setting("ai_timeout_sec", str(cfg["timeout_sec"]))
         if "stream" in cfg:
             self.set_setting("ai_stream", "1" if cfg["stream"] else "0")
+        if "external_ack" in cfg:
+            self.set_setting("ai_external_ack", str(cfg["external_ack"] or ""))
         self.save()
 
     def upsert_entry(self, entry: CalendarEntry) -> CalendarEntry:
@@ -1441,12 +1496,27 @@ class EncryptedRepository:
                 start_date=doc.reply_due,
                 start_time=doc.reply_time or "",
                 all_day=not doc.reply_time,
-                status="완료" if doc.status == "완료" else "",
+                status="완료" if self.is_doc_status_completed(doc.status) else "",
                 linked_doc_id=int(doc.entry_id),
             )
             return self.upsert_entry(sched)
         self._sync_reply_schedule_for_doc(doc)
         return self.get_reply_schedule(doc.entry_id)
+
+    def is_doc_status_completed(self, status: str | None) -> bool:
+        """문서 처리 상태가 '완료 처리'(완료·취소 및 사용자 지정 완료 단계)인지 판별한다."""
+        st = (status or "").strip()
+        if not st:
+            return False
+        saved = self.get_setting("task_completed_statuses")
+        if saved:
+            try:
+                loaded = json.loads(saved)
+                if isinstance(loaded, list):
+                    return st in ({str(s).strip() for s in loaded if str(s).strip()} | {"완료"})
+            except Exception:
+                pass
+        return st in ("완료", "취소")
 
     def _sync_reply_schedule_for_doc(self, doc: CalendarEntry) -> None:
         """문서가 바뀌면 이미 있는 회신 일정의 날짜·제목·완료 상태를 따라가게 한다 (일정을 새로 만들지는 않는다)."""
@@ -1471,7 +1541,7 @@ class EncryptedRepository:
                 due,
                 doc.reply_time or "",
                 int(not doc.reply_time),
-                "완료" if doc.status == "완료" else "",
+                "완료" if self.is_doc_status_completed(doc.status) else "",
                 datetime.now().isoformat(timespec="seconds"),
                 int(doc.entry_id),
                 EntryType.SCHEDULE.value,

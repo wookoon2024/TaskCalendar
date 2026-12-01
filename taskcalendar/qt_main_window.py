@@ -444,7 +444,7 @@ def app_stylesheet(p: dict[str, str]) -> str:
 
 
 def day_cell_style(p: dict[str, str], in_month: bool, is_today: bool, is_selected: bool) -> str:
-    bg = p["panel"]
+    bg = p["panel"] if in_month else p["panel_alt"]
     border_color = p["line"]
     if is_selected:
         bg = p.get("accent_soft", "#FFF7CC")
@@ -1428,7 +1428,7 @@ class MemoBoardCard(QFrame):
         def _icon_btn(icon_name: str, tip: str) -> QPushButton:
             b = QPushButton()
             b.setObjectName("memoBoardIconBtn")
-            b.setIcon(QIcon(str(asset_path(icon_name))))
+            b.setIcon(self._cached_icon(icon_name))
             b.setIconSize(QSize(12, 12))
             b.setFixedSize(22, 22)
             b.setCursor(Qt.PointingHandCursor)
@@ -1511,43 +1511,65 @@ class MemoBoardCard(QFrame):
     def is_pinned(self) -> bool:
         return (getattr(self.entry, "icon_type", "") or "") == "floating"
 
+    _ICON_CACHE: dict[str, QIcon] = {}
+
+    @classmethod
+    def _cached_icon(cls, icon_name: str) -> QIcon:
+        icon = cls._ICON_CACHE.get(icon_name)
+        if icon is None:
+            icon = QIcon(str(asset_path(icon_name)))
+            cls._ICON_CACHE[icon_name] = icon
+        return icon
+
     def apply_theme(self) -> None:
-        th = MEMO_THEMES[self.theme_key()]
-        radius_bottom = "8px"
-        self.setStyleSheet(f"""
-            QFrame#memoBoardCard {{ background-color: {th['bg']}; border: 1px solid {th['border']}; border-radius: 8px; }}
-            QFrame#memoBoardHeader {{ background-color: {th['header']}; border: none;
-                border-top-left-radius: 8px; border-top-right-radius: 8px;
-                border-bottom-left-radius: {radius_bottom if self._collapsed else '0px'};
-                border-bottom-right-radius: {radius_bottom if self._collapsed else '0px'}; }}
-            QWidget#memoBoardBodyWrap {{ background: transparent; }}
-            QLineEdit#memoBoardTitle {{ background: transparent; border: none; color: {th['text']};
-                font-size: 13px; font-weight: bold; padding: 0 2px; }}
-            QLabel#memoBoardTag {{ color: {th['text']}; background: rgba(255,255,255,0.55);
-                border-radius: 8px; padding: 1px 8px; font-size: 11px; }}
-            QLabel#memoBoardDot {{ color: {'#16a34a' if self._floating else th['text']}; font-size: 11px; font-weight: bold; }}
-            QPushButton#memoBoardIconBtn {{ background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 0; }}
-            QPushButton#memoBoardIconBtn:hover {{ background: rgba(255,255,255,0.75); border-color: rgba(0,0,0,0.15); }}
-            QTextEdit#memoBoardBody {{ background: transparent; border: none; color: {th['text']};
-                font-size: {self._font_pt}pt; }}
-        """)
+        tkey = (self.theme_key(), self._floating, self._collapsed, self._font_pt)
+        if getattr(self, "_applied_theme_key", None) != tkey:
+            self._applied_theme_key = tkey
+            th = MEMO_THEMES[tkey[0]]
+            radius_bottom = "8px"
+            self.setStyleSheet(f"""
+                QFrame#memoBoardCard {{ background-color: {th['bg']}; border: 1px solid {th['border']}; border-radius: 8px; }}
+                QFrame#memoBoardHeader {{ background-color: {th['header']}; border: none;
+                    border-top-left-radius: 8px; border-top-right-radius: 8px;
+                    border-bottom-left-radius: {radius_bottom if self._collapsed else '0px'};
+                    border-bottom-right-radius: {radius_bottom if self._collapsed else '0px'}; }}
+                QWidget#memoBoardBodyWrap {{ background: transparent; }}
+                QLineEdit#memoBoardTitle {{ background: transparent; border: none; color: {th['text']};
+                    font-size: 13px; font-weight: bold; padding: 0 2px; }}
+                QLabel#memoBoardTag {{ color: {th['text']}; background: rgba(255,255,255,0.55);
+                    border-radius: 8px; padding: 1px 8px; font-size: 11px; }}
+                QLabel#memoBoardDot {{ color: {'#16a34a' if self._floating else th['text']}; font-size: 11px; font-weight: bold; }}
+                QPushButton#memoBoardIconBtn {{ background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 0; }}
+                QPushButton#memoBoardIconBtn:hover {{ background: rgba(255,255,255,0.75); border-color: rgba(0,0,0,0.15); }}
+                QTextEdit#memoBoardBody {{ background: transparent; border: none; color: {th['text']};
+                    font-size: {self._font_pt}pt; }}
+            """)
         self._update_header_state()
 
     def _update_header_state(self) -> None:
+        hkey = (self._floating, self.is_pinned(), self._collapsed)
+        if getattr(self, "_applied_header_key", None) == hkey:
+            return
+        self._applied_header_key = hkey
         self.dot.setText("●" if self._floating else "○")
         self.dot.setToolTip("바탕화면에 떠 있음" if self._floating else "바탕화면에 떠 있지 않음 (빈 곳 더블클릭으로 띄우기)")
-        pinned = self.is_pinned()
-        self.pin_btn.setIcon(QIcon(str(asset_path("pin_active.svg" if pinned else "pin_inactive.svg"))))
+        pinned = hkey[1]
+        self.pin_btn.setIcon(self._cached_icon("pin_active.svg" if pinned else "pin_inactive.svg"))
         self.pin_btn.setToolTip("항상 위에 고정 해제" if pinned else "항상 위에 고정 (바탕화면에 띄울 때 다른 창 위에)")
-        self.collapse_btn.setIcon(QIcon(str(asset_path("memo_maximize.svg" if self._collapsed else "memo_minimize.svg"))))
+        self.collapse_btn.setIcon(self._cached_icon("memo_maximize.svg" if self._collapsed else "memo_minimize.svg"))
 
     def set_floating(self, floating: bool, group_name: str = "") -> None:
+        changed = (self._floating != floating) or (self.tag.text() != group_name)
         self._floating = floating
         self.tag.setText(group_name)
         self.tag.setVisible(bool(group_name))
-        self.apply_theme()
+        if changed:
+            self.apply_theme()
 
     def set_collapsed(self, collapsed: bool) -> None:
+        if self._collapsed == collapsed and getattr(self, "_collapse_initialized", False):
+            return
+        self._collapse_initialized = True
         self._collapsed = collapsed
         self.body_wrap.setVisible(not collapsed)
         if collapsed:
@@ -1570,6 +1592,9 @@ class MemoBoardCard(QFrame):
         title = self.title_edit.text().strip()
         plain = self.body.toPlainText().strip()
         description = self.body.toHtml() if plain else ""
+        shown, from_body = memo_display_title(title, plain)
+        self.title_edit.setPlaceholderText(shown if from_body else "제목")
+        self._fit_title_width()
         old_title = (self.entry.title or "").strip()
         new_title = title or ("제목 없음" if (plain or old_title) else "")
         if new_title == old_title and description == (self.entry.description or ""):
@@ -5504,6 +5529,8 @@ class MainWindow(QMainWindow):
         self.memo_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.memo_grid_host = QWidget()
         self.memo_grid_host.setObjectName("memoGridHost")
+        self.memo_grid_host.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.memo_grid_host.customContextMenuRequested.connect(self._show_memo_board_empty_menu)
         host_layout = QVBoxLayout(self.memo_grid_host)
         host_layout.setContentsMargins(0, 0, 0, 16)
         host_layout.setSpacing(0)
@@ -5574,11 +5601,17 @@ class MainWindow(QMainWindow):
                 dlg.entry.description = saved.description
             title_input = getattr(dlg, "title_input", None)
             desc_input = getattr(dlg, "description_input", None)
-            shown_title = "" if (saved.title or "") in ("제목 없음", "(제목 없음)") else (saved.title or "")
-            if title_input is not None and title_input.text() != shown_title:
+            plain_desc = self._memo_plain_text(saved)
+            shown, from_body = memo_display_title((saved.title or "").strip(), plain_desc)
+            shown_title = "" if from_body or (saved.title or "").strip() in ("제목 없음", "(제목 없음)") else (saved.title or "").strip()
+            if title_input is not None:
                 title_input.blockSignals(True)
-                title_input.setText(shown_title)
+                if title_input.text() != shown_title:
+                    title_input.setText(shown_title)
+                title_input.setPlaceholderText(shown if from_body else "메모 제목")
                 title_input.blockSignals(False)
+                if hasattr(dlg, "_update_title_input_width"):
+                    dlg._update_title_input_width()
             if desc_input is not None:
                 desc_input.blockSignals(True)
                 if (saved.description or "").strip():
@@ -5761,66 +5794,21 @@ class MainWindow(QMainWindow):
             lines = lines[1:]
         return "\n".join(lines)
 
-    def _render_memo_page(self) -> None:
+    def _render_memo_page(self, *, force: bool = False) -> None:
         if not hasattr(self, "memo_grid"):
             return
+        from taskcalendar.fonts import ui_font_scale
+
         p = self.palette
         accent = p.get("accent", "#2563EB")
         line = p.get("line_soft", p.get("line", "#E2E8F0"))
         muted = p.get("muted", "#64748B")
-        self.memo_page.setStyleSheet(f"""
-            QFrame#memoPage, QWidget#memoGridHost {{ background: {p['panel']}; }}
-            QScrollArea#memoScroll {{ background: {p['panel']}; border: none; }}
-            QLabel#memoPageTitle {{ color: {p['text']}; font-size: 15px; font-weight: 700; background: transparent; }}
-            QFrame#memoTabCard {{ background: {p.get('panel', '#FFFFFF')}; border: 1px solid {line}; border-radius: 10px; }}
-            QFrame#memoTabCard:hover {{ border: 1px solid {accent}; }}
-            QLabel {{ background: transparent; border: none; }}
-            QLineEdit {{ border: 1px solid {p.get('line', '#CBD5E0')}; border-radius: 6px; padding: 0 8px;
-                         background: {p.get('panel_alt', p['panel'])}; color: {p['text']}; }}
-            QLineEdit:focus {{ border: 1px solid {accent}; }}
-        """)
+        pal_key = (tuple(sorted((str(k), str(v)) for k, v in p.items())), ui_font_scale())
 
         groups = self.repository.list_memo_groups()
         group_titles = {str(g.get("id", "")): str(g.get("title", "그룹")) for g in groups if g.get("id")}
         if self._memo_page_group and self._memo_page_group not in group_titles:
             self._memo_page_group = ""
-
-        # 그룹 칩: 전체 + 플로팅 그룹들 (그룹이 있을 때만)
-        while self.memo_chip_layout.count():
-            item = self.memo_chip_layout.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.hide()
-                w.deleteLater()
-        chips = ([("", "전체")] + list(group_titles.items())) if group_titles else []
-        for gid, title in chips:
-            gdlg = self._active_group_dialogs.get(gid) if gid else None
-            is_open = gdlg is not None and gdlg.isVisible()
-            chip = QPushButton(f"● {title}" if is_open else title)
-            chip.setCursor(Qt.PointingHandCursor)
-            if gid:
-                chip.setToolTip(
-                    ("바탕화면에 떠 있음. " if is_open else "")
-                    + "오른쪽 클릭: 바탕화면에 띄우기·이름 바꾸기·삭제"
-                )
-                chip.setContextMenuPolicy(Qt.CustomContextMenu)
-                chip.customContextMenuRequested.connect(
-                    lambda pos, g=gid, c=chip: self._show_memo_chip_menu(g, c.mapToGlobal(pos))
-                )
-            chip.setFixedHeight(26)
-            active = gid == self._memo_page_group
-            chip.setStyleSheet(f"""
-                QPushButton {{
-                    background: {accent if active else 'transparent'};
-                    color: {'#FFFFFF' if active else muted};
-                    border: 1px solid {accent if active else line};
-                    border-radius: 13px; padding: 0 12px; font-size: 12px;
-                    font-weight: {600 if active else 500};
-                }}
-                QPushButton:hover {{ border: 1px solid {accent}; color: {'#FFFFFF' if active else accent}; }}
-            """)
-            chip.clicked.connect(lambda _=False, g=gid: self._set_memo_page_group(g))
-            self.memo_chip_layout.addWidget(chip)
 
         items = self._ordered_memos(self.repository.list_memos())
         total = len(items)
@@ -5840,86 +5828,183 @@ class MainWindow(QMainWindow):
                 e for e in items
                 if query in (e.title or "").lower() or query in self._memo_plain_text(e).lower()
             ]
-        # 항상 '메모 보이는 수 / 전체 수개' 로 쓰고 폭을 고정해, 검색·그룹을 바꿔도 옆 칩이 밀리지 않게 한다
-        self.memo_page_title.setText(f"메모 {len(items)} / {total}개")
 
-        board_cards = set(getattr(self, "_memo_board_cards", {}).values())
-        while self.memo_grid.count():
-            item = self.memo_grid.takeAt(0)
-            w = item.widget()
-            if w is None:
-                continue
-            if w in board_cards:
-                continue  # 재사용 (아래에서 다시 배치)
-            w.hide()
-            w.deleteLater()
-
-        if not items and not drafts:
-            for card in board_cards:
-                card.flush()
-                card.hide()
-                card.deleteLater()
-            self._memo_board_cards = {}
-            msg = "검색 결과가 없습니다." if query else "등록된 메모가 없습니다.  위의 [＋ 메모 추가] 로 새 메모를 만들어 보세요."
-            empty = QLabel(msg)
-            empty.setAlignment(Qt.AlignCenter)
-            empty.setStyleSheet(f"color: {muted}; font-size: 13px; padding: 48px 0;")
-            self.memo_grid.addWidget(empty, 0, 0, 1, 6)
-            self._memo_page_cols = 1
-            return
-
-        cols = self._memo_page_columns()
-        self._memo_page_cols = cols
-        for c in range(7):
-            self.memo_grid.setColumnStretch(c, 0)
-        self.memo_grid.setColumnStretch(cols, 1)  # 카드 크기는 고정, 남는 폭은 오른쪽으로
+        cols = self._memo_page_columns() if (items or drafts) else 1
         width, height = self._memo_card_size()
         font_pt = self._memo_font_pt()
-        cards_by_id = getattr(self, "_memo_board_cards", {})
-        alive: dict[int, MemoBoardCard] = {}
-        target_card = None
-        cards: list[QWidget] = []
-        for entry in items:
-            eid = int(entry.entry_id)
-            card = cards_by_id.get(eid)
-            if card is not None and card._full_size != QSize(width, height):
-                card.flush()
-                card.hide()
-                card.deleteLater()
-                card = None
-            if card is None:
-                card = MemoBoardCard(self, entry, width, height, font_pt)
-            elif not card.is_editing():
-                card.load(entry)
-            dlg = self._active_memo_dialogs.get(eid)
-            # 그룹은 위쪽 그룹 칩으로 보므로 카드 제목 줄에는 표시하지 않는다
-            card.set_floating(dlg is not None and dlg.isVisible())
-            card.set_collapsed(self._memo_is_collapsed(eid))
-            alive[eid] = card
-            cards.append(card)
-            if self._memo_page_scroll_to is not None and entry.entry_id == self._memo_page_scroll_to:
-                target_card = card
-        for eid, card in cards_by_id.items():
-            if eid not in alive:
-                card.flush()
-                card.hide()
-                card.deleteLater()
-        self._memo_board_cards = alive
-        draft_cards = [self._memo_draft_card(dlg) for dlg in drafts]
-        for dc in draft_cards:
-            dc.setFixedSize(width, height)
-        cards.extend(draft_cards)
-        seen = getattr(self, "_memo_seen_drafts", set())
-        fresh = [card for dlg, card in zip(drafts, draft_cards) if id(dlg) not in seen]
-        self._memo_seen_drafts = {id(dlg) for dlg in drafts}
-        if fresh and target_card is None:
-            target_card = fresh[-1]  # 방금 만든 새 메모가 보이도록 (처음 한 번만)
-        for idx, card in enumerate(cards):
-            self.memo_grid.addWidget(card, idx // cols, idx % cols, Qt.AlignTop | Qt.AlignLeft)
-            card.show()
-        if target_card is not None:
-            self._memo_page_scroll_to = None
-            QTimer.singleShot(0, lambda w=target_card: self.memo_scroll.ensureWidgetVisible(w, 0, 12))
+
+        # 변경 사항이 전혀 없으면 탭 전환 시 0ms 즉시 반환
+        open_groups = tuple(
+            gid for gid in group_titles
+            if (gdlg := self._active_group_dialogs.get(gid)) is not None and gdlg.isVisible()
+        )
+        items_sig = tuple(
+            (
+                int(e.entry_id) if e.entry_id is not None else -1,
+                e.title,
+                e.updated_at,
+                getattr(e, "bg_color", ""),
+                e.memo_group,
+                len(e.description or ""),
+                (dlg := self._active_memo_dialogs.get(int(e.entry_id))) is not None and dlg.isVisible() if e.entry_id is not None else False,
+                self._memo_is_collapsed(int(e.entry_id)) if e.entry_id is not None else False,
+            )
+            for e in items
+        )
+        render_sig = (
+            pal_key,
+            tuple(group_titles.items()),
+            open_groups,
+            self._memo_page_group,
+            query,
+            total,
+            cols,
+            width,
+            height,
+            font_pt,
+            items_sig,
+            tuple(id(d) for d in drafts),
+            self._memo_page_scroll_to,
+        )
+        if not force and getattr(self, "_last_memo_render_sig", None) == render_sig:
+            return
+        self._last_memo_render_sig = render_sig
+
+        self.memo_page.setUpdatesEnabled(False)
+        try:
+            if getattr(self, "_memo_page_style_key", None) != pal_key:
+                self._memo_page_style_key = pal_key
+                self.memo_page.setStyleSheet(f"""
+                    QFrame#memoPage, QWidget#memoGridHost {{ background: {p['panel']}; }}
+                    QScrollArea#memoScroll {{ background: {p['panel']}; border: none; }}
+                    QLabel#memoPageTitle {{ color: {p['text']}; font-size: 15px; font-weight: 700; background: transparent; }}
+                    QFrame#memoTabCard {{ background: {p.get('panel', '#FFFFFF')}; border: 1px solid {line}; border-radius: 10px; }}
+                    QFrame#memoTabCard:hover {{ border: 1px solid {accent}; }}
+                    QLabel {{ background: transparent; border: none; }}
+                    QLineEdit {{ border: 1px solid {p.get('line', '#CBD5E0')}; border-radius: 6px; padding: 0 8px;
+                                 background: {p.get('panel_alt', p['panel'])}; color: {p['text']}; }}
+                    QLineEdit:focus {{ border: 1px solid {accent}; }}
+                """)
+
+            # 그룹 칩: 전체 + 플로팅 그룹들 (그룹이 있을 때만)
+            while self.memo_chip_layout.count():
+                item = self.memo_chip_layout.takeAt(0)
+                w = item.widget()
+                if w is not None:
+                    w.hide()
+                    w.deleteLater()
+            chips = ([("", "전체")] + list(group_titles.items())) if group_titles else []
+            for gid, title in chips:
+                gdlg = self._active_group_dialogs.get(gid) if gid else None
+                is_open = gdlg is not None and gdlg.isVisible()
+                chip = QPushButton(f"● {title}" if is_open else title)
+                chip.setCursor(Qt.PointingHandCursor)
+                if gid:
+                    chip.setToolTip(
+                        ("바탕화면에 떠 있음. " if is_open else "")
+                        + "오른쪽 클릭: 바탕화면에 띄우기·이름 바꾸기·삭제"
+                    )
+                    chip.setContextMenuPolicy(Qt.CustomContextMenu)
+                    chip.customContextMenuRequested.connect(
+                        lambda pos, g=gid, c=chip: self._show_memo_chip_menu(g, c.mapToGlobal(pos))
+                    )
+                chip.setFixedHeight(26)
+                active = gid == self._memo_page_group
+                chip.setStyleSheet(f"""
+                    QPushButton {{
+                        background: {accent if active else 'transparent'};
+                        color: {'#FFFFFF' if active else muted};
+                        border: 1px solid {accent if active else line};
+                        border-radius: 13px; padding: 0 12px; font-size: 12px;
+                        font-weight: {600 if active else 500};
+                    }}
+                    QPushButton:hover {{ border: 1px solid {accent}; color: {'#FFFFFF' if active else accent}; }}
+                """)
+                chip.clicked.connect(lambda _=False, g=gid: self._set_memo_page_group(g))
+                self.memo_chip_layout.addWidget(chip)
+
+            # 항상 '메모 보이는 수 / 전체 수개' 로 쓰고 폭을 고정해, 검색·그룹을 바꿔도 옆 칩이 밀리지 않게 한다
+            self.memo_page_title.setText(f"메모 {len(items)} / {total}개")
+
+            board_cards = set(getattr(self, "_memo_board_cards", {}).values())
+            while self.memo_grid.count():
+                item = self.memo_grid.takeAt(0)
+                w = item.widget()
+                if w is None:
+                    continue
+                if w in board_cards:
+                    continue  # 재사용 (아래에서 다시 배치)
+                w.hide()
+                w.deleteLater()
+
+            if not items and not drafts:
+                for card in board_cards:
+                    card.flush()
+                    card.hide()
+                    card.deleteLater()
+                self._memo_board_cards = {}
+                msg = "검색 결과가 없습니다." if query else "등록된 메모가 없습니다.  위의 [＋ 메모 추가] 로 새 메모를 만들어 보세요."
+                empty = QLabel(msg)
+                empty.setAlignment(Qt.AlignCenter)
+                empty.setStyleSheet(f"color: {muted}; font-size: 13px; padding: 48px 0;")
+                self.memo_grid.addWidget(empty, 0, 0, 1, 6)
+                self._memo_page_cols = 1
+                return
+
+            self._memo_page_cols = cols
+            for c in range(7):
+                self.memo_grid.setColumnStretch(c, 0)
+            self.memo_grid.setColumnStretch(cols, 1)  # 카드 크기는 고정, 남는 폭은 오른쪽으로
+            cards_by_id = getattr(self, "_memo_board_cards", {})
+            alive: dict[int, MemoBoardCard] = {}
+            target_card = None
+            cards: list[QWidget] = []
+            for entry in items:
+                eid = int(entry.entry_id)
+                card = cards_by_id.get(eid)
+                if card is not None and card._full_size != QSize(width, height):
+                    card.flush()
+                    card.hide()
+                    card.deleteLater()
+                    card = None
+                entry_sig = (entry.title, entry.updated_at, getattr(entry, "bg_color", ""), entry.memo_group, entry.description)
+                if card is None:
+                    card = MemoBoardCard(self, entry, width, height, font_pt)
+                    card._loaded_entry_sig = entry_sig
+                elif not card.is_editing() and getattr(card, "_loaded_entry_sig", None) != entry_sig:
+                    card.load(entry)
+                    card._loaded_entry_sig = entry_sig
+                dlg = self._active_memo_dialogs.get(eid)
+                # 그룹은 위쪽 그룹 칩으로 보므로 카드 제목 줄에는 표시하지 않는다
+                card.set_floating(dlg is not None and dlg.isVisible())
+                card.set_collapsed(self._memo_is_collapsed(eid))
+                alive[eid] = card
+                cards.append(card)
+                if self._memo_page_scroll_to is not None and entry.entry_id == self._memo_page_scroll_to:
+                    target_card = card
+            for eid, card in cards_by_id.items():
+                if eid not in alive:
+                    card.flush()
+                    card.hide()
+                    card.deleteLater()
+            self._memo_board_cards = alive
+            draft_cards = [self._memo_draft_card(dlg) for dlg in drafts]
+            for dc in draft_cards:
+                dc.setFixedSize(width, height)
+            cards.extend(draft_cards)
+            seen = getattr(self, "_memo_seen_drafts", set())
+            fresh = [card for dlg, card in zip(drafts, draft_cards) if id(dlg) not in seen]
+            self._memo_seen_drafts = {id(dlg) for dlg in drafts}
+            if fresh and target_card is None:
+                target_card = fresh[-1]  # 방금 만든 새 메모가 보이도록 (처음 한 번만)
+            for idx, card in enumerate(cards):
+                self.memo_grid.addWidget(card, idx // cols, idx % cols, Qt.AlignTop | Qt.AlignLeft)
+                card.show()
+            if target_card is not None:
+                self._memo_page_scroll_to = None
+                QTimer.singleShot(0, lambda w=target_card: self.memo_scroll.ensureWidgetVisible(w, 0, 12))
+        finally:
+            self.memo_page.setUpdatesEnabled(True)
 
     def _debounced_render_memo_page(self, delay_ms: int = 150) -> None:
         """메모가 저장될 때 불린다. 메모 탭을 보고 있을 때만 잠시 뒤 다시 그린다."""
@@ -5998,6 +6083,72 @@ class MainWindow(QMainWindow):
         if added:
             self._memo_page_group = added[-1]
         self._render_memo_page()
+
+    def _show_memo_board_empty_menu(self, pos: QPoint) -> None:
+        """메모 보드 빈 공간 우클릭 시 컨텍스트 메뉴 표시."""
+        child = self.memo_grid_host.childAt(pos)
+        w = child
+        while w is not None and w is not self.memo_grid_host:
+            if isinstance(w, MemoBoardCard):
+                return
+            w = w.parentWidget()
+        menu = QMenu(self)
+        style_menu(menu, self.palette)
+        menu.addAction("새 메모 추가").triggered.connect(self._add_memo_from_board)
+        menu.addAction("새 메모 그룹 추가").triggered.connect(self._add_memo_group_from_board)
+
+        cards = list(getattr(self, "_memo_board_cards", {}).values())
+        if cards:
+            menu.addSeparator()
+            any_expanded = any(not c._collapsed for c in cards)
+            any_collapsed = any(c._collapsed for c in cards)
+            if any_expanded:
+                menu.addAction("모든 메모 접기").triggered.connect(lambda: self._set_all_board_memos_collapsed(True))
+            if any_collapsed:
+                menu.addAction("모든 메모 펼치기").triggered.connect(lambda: self._set_all_board_memos_collapsed(False))
+
+        open_floats = [
+            dlg for dlg in list(self._active_memo_dialogs.values())
+            if dlg is not None and dlg.isVisible()
+        ]
+        if open_floats:
+            menu.addSeparator()
+            menu.addAction(f"바탕화면 메모 모두 닫기 ({len(open_floats)}개)").triggered.connect(
+                self._close_all_floating_memos_from_board
+            )
+
+        menu.addSeparator()
+        menu.addAction("새로고침").triggered.connect(lambda: self._render_memo_page(force=True))
+        menu.exec(self.memo_grid_host.mapToGlobal(pos))
+
+    def _set_all_board_memos_collapsed(self, collapsed: bool) -> None:
+        cards = list(getattr(self, "_memo_board_cards", {}).values())
+        if not cards:
+            return
+        for card in cards:
+            eid = getattr(card.entry, "entry_id", None)
+            if eid is not None:
+                eid_int = int(eid)
+                if collapsed:
+                    card.flush()
+                dlg = self._active_memo_dialogs.get(eid_int)
+                if dlg is not None and dlg.isVisible() and hasattr(dlg, "_toggle_collapse"):
+                    if bool(getattr(dlg, "_is_collapsed", False)) != collapsed:
+                        dlg._toggle_collapse()
+                else:
+                    self.repository.set_setting(f"memo_collapsed_{eid_int}", "1" if collapsed else "0")
+                card.set_collapsed(collapsed)
+        self.repository.save()
+        self._render_memo_page(force=True)
+
+    def _close_all_floating_memos_from_board(self) -> None:
+        for dlg in list(self._active_memo_dialogs.values()):
+            if dlg is not None and dlg.isVisible():
+                try:
+                    dlg.close()
+                except Exception:
+                    pass
+        self._render_memo_page(force=True)
 
     def _show_memo_chip_menu(self, gid: str, global_pos: QPoint) -> None:
         grp = self.repository.get_memo_group(gid)
@@ -6542,12 +6693,15 @@ class MainWindow(QMainWindow):
         menu.exec(global_pos)
 
     def open_linked_document(self, doc_id: int | None) -> None:
-        """회신 일정에 연결된 접수 문서의 등록/수정 창을 연다."""
+        """회신 일정에 연결된 문서를 [문서] 탭으로 이동해 찾아 선택·강조 표시한다."""
         doc = self.repository.get_entry(int(doc_id)) if doc_id else None
         if doc is None:
             QMessageBox.information(self, "관련 문서", "연결된 문서를 찾을 수 없습니다. (삭제되었을 수 있습니다)")
             return
-        self._edit_entry(EntryType.TASK, doc)
+        self._open_task_manager()
+        dlg = getattr(self, "_task_manager_dialog", None)
+        if dlg is not None:
+            dlg.select_and_highlight_task(doc.entry_id)
 
     def open_linked_work(self, work_id: int | None, work_type: str = "work", title: str = "") -> None:
         """연결된 업무 또는 분류 폴더로 WorkManager를 열고 해당 항목 선택"""
@@ -7720,8 +7874,6 @@ class MainWindow(QMainWindow):
         # 이미 열려 있으면 새로 띄우지 않고 기존 창을 앞으로 가져온다.
         open_dialog = getattr(self, "_settings_dialog", None)
         if open_dialog is not None:
-            if initial_tab == "ai":  # 이미 열린 환경설정에서 [AI 설정]을 누르면 AI 페이지로
-                open_dialog.nav_list.setCurrentRow(8)
             open_dialog.raise_()
             open_dialog.activateWindow()
             return
@@ -7766,7 +7918,6 @@ class MainWindow(QMainWindow):
             calendar_sidebar_title_only=getattr(self, "calendar_sidebar_title_only", False),
             ui_font_family=self.repository.get_setting("ui_font_family", fonts.DEFAULT_FAMILY),
             ui_font_scale=self.repository.get_setting("ui_font_scale", fonts.DEFAULT_SCALE),
-            work_enable_context_menu=self.repository.get_setting("work_enable_context_menu", "0") == "1",
             work_copy_attachments_default=self.repository.get_setting("work_copy_attachments_default", "1") != "0",
             work_delete_attachments_default=self.repository.get_setting("work_delete_attachments_default", "1") != "0",
             work_default_cycle=self.repository.get_setting("work_default_cycle", "수시"),
@@ -7777,6 +7928,7 @@ class MainWindow(QMainWindow):
             desktop_widget_opacity=int(self.repository.get_setting("desktop_widget_opacity", "85")),
         )
         self._settings_dialog = dialog
+        dialog.apply_requested.connect(lambda: self._apply_settings_result(dialog.result))
         try:
             accepted = dialog.exec()
         finally:
@@ -7799,158 +7951,152 @@ class MainWindow(QMainWindow):
                 self._holidays_fixed, self._holidays_yearly = self._load_holidays()
                 self.refresh()
                 return
-            new_shortcut = str(dialog.result["shortcut"])
-            if self.hotkey_manager is not None and not self.hotkey_manager.update_shortcut(new_shortcut):
-                QMessageBox.warning(self, "단축키 오류", "해당 캘린더 단축키를 다른 프로그램에서 사용 중이오니, 다른 단축키로 변경해 주세요.")
-                return
-            new_memo_shortcut = str(dialog.result.get("memo_shortcut", default_memo_shortcut()))
-            if self.memo_hotkey_manager is not None and not self.memo_hotkey_manager.update_shortcut(new_memo_shortcut):
-                QMessageBox.warning(self, "단축키 오류", "해당 메모 단축키를 다른 프로그램에서 사용 중이오니, 다른 단축키로 변경해 주세요.")
-                return
-            new_doc_shortcut = str(dialog.result.get("doc_shortcut", default_doc_shortcut()))
-            if self.doc_hotkey_manager is not None and not self.doc_hotkey_manager.update_shortcut(new_doc_shortcut):
-                QMessageBox.warning(self, "단축키 오류", "해당 문서 단축키를 다른 프로그램에서 사용 중이오니, 다른 단축키로 변경해 주세요.")
-                return
-            new_work_shortcut = str(dialog.result.get("work_shortcut", default_work_shortcut()))
-            if self.work_hotkey_manager is not None and not self.work_hotkey_manager.update_shortcut(new_work_shortcut):
-                QMessageBox.warning(self, "단축키 오류", "해당 업무 단축키를 다른 프로그램에서 사용 중이오니, 다른 단축키로 변경해 주세요.")
-                return
-            self.theme_name = str(dialog.result["theme"])
-            self.repository.set_setting("theme", self.theme_name)
-            self.repository.set_setting("toggle_shortcut", new_shortcut)
-            self.repository.set_setting("memo_toggle_shortcut", new_memo_shortcut)
-            self.repository.set_setting("doc_toggle_shortcut", new_doc_shortcut)
-            self.repository.set_setting("work_toggle_shortcut", new_work_shortcut)
-            requested_auto_start = bool(dialog.result["auto_start"])
-            applied = set_startup_enabled(requested_auto_start)
-            current_auto_start = is_startup_enabled()
-            self.repository.set_setting("auto_start", "1" if current_auto_start else "0")
-            self._sticker_animation_enabled = bool(dialog.result.get("sticker_animation_enabled", True))
-            self.repository.set_setting("sticker_animation_enabled", "1" if self._sticker_animation_enabled else "0")
-            self.hide_completed_on_calendar = bool(dialog.result.get("hide_completed_on_calendar", True))
-            self.repository.set_setting("hide_completed_on_calendar", "1" if self.hide_completed_on_calendar else "0")
-            self.show_task_count_on_calendar = bool(dialog.result.get("show_task_count_on_calendar", True))
-            self.repository.set_setting("show_task_count_on_calendar", "1" if self.show_task_count_on_calendar else "0")
-            if "calendar_task_statuses" in dialog.result:
-                self.calendar_task_statuses = list(dialog.result["calendar_task_statuses"])
-                self.repository.set_setting("calendar_task_statuses", json.dumps(self.calendar_task_statuses, ensure_ascii=False))
-            self.show_lunar_calendar = bool(dialog.result.get("show_lunar_calendar", True))
-            self.repository.set_setting("show_lunar_calendar", "1" if self.show_lunar_calendar else "0")
-            self.lunar_display_frequency = str(dialog.result.get("lunar_display_frequency", "weekly"))
-            self.repository.set_setting("lunar_display_frequency", self.lunar_display_frequency)
-            self.show_solar_terms = bool(dialog.result.get("show_solar_terms", True))
-            self.repository.set_setting("show_solar_terms", "1" if self.show_solar_terms else "0")
-            new_cal_title_only = bool(dialog.result.get("calendar_sidebar_title_only", False))
-            self.repository.set_setting("calendar_sidebar_title_only", "1" if new_cal_title_only else "0")
-            if getattr(self, "calendar_sidebar_title_only", False) != new_cal_title_only:
-                self.calendar_sidebar_title_only = new_cal_title_only
-                if hasattr(self, "_render_sidebar") and getattr(self, "sidebar_mode", "") == "day":
-                    self._render_sidebar()
+            self._apply_settings_result(dialog.result)
+
+    def _apply_settings_result(self, result: dict) -> None:
+        """환경설정 값(SettingsDialog.result)을 프로그램에 반영한다. [확인]과 [적용]이 함께 쓴다."""
+        new_shortcut = str(result["shortcut"])
+        if self.hotkey_manager is not None and not self.hotkey_manager.update_shortcut(new_shortcut):
+            QMessageBox.warning(self, "단축키 오류", "해당 캘린더 단축키를 다른 프로그램에서 사용 중이오니, 다른 단축키로 변경해 주세요.")
+            return
+        new_memo_shortcut = str(result.get("memo_shortcut", default_memo_shortcut()))
+        if self.memo_hotkey_manager is not None and not self.memo_hotkey_manager.update_shortcut(new_memo_shortcut):
+            QMessageBox.warning(self, "단축키 오류", "해당 메모 단축키를 다른 프로그램에서 사용 중이오니, 다른 단축키로 변경해 주세요.")
+            return
+        new_doc_shortcut = str(result.get("doc_shortcut", default_doc_shortcut()))
+        if self.doc_hotkey_manager is not None and not self.doc_hotkey_manager.update_shortcut(new_doc_shortcut):
+            QMessageBox.warning(self, "단축키 오류", "해당 문서 단축키를 다른 프로그램에서 사용 중이오니, 다른 단축키로 변경해 주세요.")
+            return
+        new_work_shortcut = str(result.get("work_shortcut", default_work_shortcut()))
+        if self.work_hotkey_manager is not None and not self.work_hotkey_manager.update_shortcut(new_work_shortcut):
+            QMessageBox.warning(self, "단축키 오류", "해당 업무 단축키를 다른 프로그램에서 사용 중이오니, 다른 단축키로 변경해 주세요.")
+            return
+        self.theme_name = str(result["theme"])
+        self.repository.set_setting("theme", self.theme_name)
+        self.repository.set_setting("toggle_shortcut", new_shortcut)
+        self.repository.set_setting("memo_toggle_shortcut", new_memo_shortcut)
+        self.repository.set_setting("doc_toggle_shortcut", new_doc_shortcut)
+        self.repository.set_setting("work_toggle_shortcut", new_work_shortcut)
+        requested_auto_start = bool(result["auto_start"])
+        applied = set_startup_enabled(requested_auto_start)
+        current_auto_start = is_startup_enabled()
+        self.repository.set_setting("auto_start", "1" if current_auto_start else "0")
+        self._sticker_animation_enabled = bool(result.get("sticker_animation_enabled", True))
+        self.repository.set_setting("sticker_animation_enabled", "1" if self._sticker_animation_enabled else "0")
+        self.hide_completed_on_calendar = bool(result.get("hide_completed_on_calendar", True))
+        self.repository.set_setting("hide_completed_on_calendar", "1" if self.hide_completed_on_calendar else "0")
+        self.show_task_count_on_calendar = bool(result.get("show_task_count_on_calendar", True))
+        self.repository.set_setting("show_task_count_on_calendar", "1" if self.show_task_count_on_calendar else "0")
+        if "calendar_task_statuses" in result:
+            self.calendar_task_statuses = list(result["calendar_task_statuses"])
+            self.repository.set_setting("calendar_task_statuses", json.dumps(self.calendar_task_statuses, ensure_ascii=False))
+        self.show_lunar_calendar = bool(result.get("show_lunar_calendar", True))
+        self.repository.set_setting("show_lunar_calendar", "1" if self.show_lunar_calendar else "0")
+        self.lunar_display_frequency = str(result.get("lunar_display_frequency", "weekly"))
+        self.repository.set_setting("lunar_display_frequency", self.lunar_display_frequency)
+        self.show_solar_terms = bool(result.get("show_solar_terms", True))
+        self.repository.set_setting("show_solar_terms", "1" if self.show_solar_terms else "0")
+        new_cal_title_only = bool(result.get("calendar_sidebar_title_only", False))
+        self.repository.set_setting("calendar_sidebar_title_only", "1" if new_cal_title_only else "0")
+        if getattr(self, "calendar_sidebar_title_only", False) != new_cal_title_only:
+            self.calendar_sidebar_title_only = new_cal_title_only
+            if hasattr(self, "_render_sidebar") and getattr(self, "sidebar_mode", "") == "day":
+                self._render_sidebar()
             
-            # Memo Settings
-            self.repository.set_setting("memo_default_color", str(dialog.result.get("memo_default_color", "random")))
-            self.repository.set_setting("memo_show_attachment_bar", "1" if dialog.result.get("memo_show_attachment_bar", True) else "0")
-            self.repository.set_setting("memo_default_floating", "1" if dialog.result.get("memo_default_floating", False) else "0")
-            self.repository.set_setting("memo_default_opacity", str(dialog.result.get("memo_default_opacity", 100)))
-            self.repository.set_setting("memo_default_size", str(dialog.result.get("memo_default_size", "380,360")))
-            self.repository.set_setting("memo_default_font_size", str(dialog.result.get("memo_default_font_size", 11)))
-            new_title_only = bool(dialog.result.get("memo_title_only", True))
-            self.repository.set_setting("memo_title_only", "1" if new_title_only else "0")
-            new_anchor = str(dialog.result.get("memo_expand_anchor", "right"))
-            self.repository.set_setting("memo_expand_anchor", new_anchor)
-            is_right_anchor = (new_anchor == "right")
-            for dlg in list(getattr(self, "_active_memo_dialogs", {}).values()):
-                if dlg is not None:
-                    dlg._expand_anchor_right = is_right_anchor
-            for gdlg in list(getattr(self, "_active_group_dialogs", {}).values()):
-                if gdlg is not None:
-                    gdlg._expand_anchor_right = is_right_anchor
-            self._apply_window_controls_visibility(bool(dialog.result.get("show_window_controls", True)), save=True)
-            if getattr(self, "memo_title_only", True) != new_title_only:
-                self.memo_title_only = new_title_only
-                if hasattr(self, "_render_sidebar") and getattr(self, "sidebar_mode", "") == "memo":
-                    self._render_sidebar()
+        # Memo Settings
+        self.repository.set_setting("memo_default_color", str(result.get("memo_default_color", "random")))
+        self.repository.set_setting("memo_show_attachment_bar", "1" if result.get("memo_show_attachment_bar", True) else "0")
+        self.repository.set_setting("memo_default_floating", "1" if result.get("memo_default_floating", False) else "0")
+        self.repository.set_setting("memo_default_opacity", str(result.get("memo_default_opacity", 100)))
+        self.repository.set_setting("memo_default_size", str(result.get("memo_default_size", "380,360")))
+        self.repository.set_setting("memo_default_font_size", str(result.get("memo_default_font_size", 11)))
+        new_title_only = bool(result.get("memo_title_only", True))
+        self.repository.set_setting("memo_title_only", "1" if new_title_only else "0")
+        new_anchor = str(result.get("memo_expand_anchor", "right"))
+        self.repository.set_setting("memo_expand_anchor", new_anchor)
+        is_right_anchor = (new_anchor == "right")
+        for dlg in list(getattr(self, "_active_memo_dialogs", {}).values()):
+            if dlg is not None:
+                dlg._expand_anchor_right = is_right_anchor
+        for gdlg in list(getattr(self, "_active_group_dialogs", {}).values()):
+            if gdlg is not None:
+                gdlg._expand_anchor_right = is_right_anchor
+        self._apply_window_controls_visibility(bool(result.get("show_window_controls", True)), save=True)
+        if getattr(self, "memo_title_only", True) != new_title_only:
+            self.memo_title_only = new_title_only
+            if hasattr(self, "_render_sidebar") and getattr(self, "sidebar_mode", "") == "memo":
+                self._render_sidebar()
 
-            auto_bk_enabled = bool(dialog.result.get("auto_backup_enabled", True))
-            self.repository.set_setting("auto_backup_enabled", "1" if auto_bk_enabled else "0")
-            self.repository.set_setting("auto_backup_interval_days", str(dialog.result.get("auto_backup_interval_days", 1)))
-            self.repository.set_setting("auto_backup_keep_count", str(dialog.result.get("auto_backup_keep_count", 5)))
+        auto_bk_enabled = bool(result.get("auto_backup_enabled", True))
+        self.repository.set_setting("auto_backup_enabled", "1" if auto_bk_enabled else "0")
+        self.repository.set_setting("auto_backup_interval_days", str(result.get("auto_backup_interval_days", 1)))
+        self.repository.set_setting("auto_backup_keep_count", str(result.get("auto_backup_keep_count", 5)))
 
-            # 글꼴 설정
-            old_font_family = self.repository.get_setting("ui_font_family", fonts.DEFAULT_FAMILY)
-            old_font_scale = self.repository.get_setting("ui_font_scale", fonts.DEFAULT_SCALE)
-            new_font_family = str(dialog.result.get("ui_font_family", old_font_family)) or fonts.DEFAULT_FAMILY
-            new_font_scale = str(dialog.result.get("ui_font_scale", old_font_scale)) or fonts.DEFAULT_SCALE
-            self.repository.set_setting("ui_font_family", new_font_family)
-            self.repository.set_setting("ui_font_scale", new_font_scale)
-            font_changed = (new_font_family != old_font_family) or (new_font_scale != old_font_scale)
+        # 글꼴 설정
+        old_font_family = self.repository.get_setting("ui_font_family", fonts.DEFAULT_FAMILY)
+        old_font_scale = self.repository.get_setting("ui_font_scale", fonts.DEFAULT_SCALE)
+        new_font_family = str(result.get("ui_font_family", old_font_family)) or fonts.DEFAULT_FAMILY
+        new_font_scale = str(result.get("ui_font_scale", old_font_scale)) or fonts.DEFAULT_SCALE
+        self.repository.set_setting("ui_font_family", new_font_family)
+        self.repository.set_setting("ui_font_scale", new_font_scale)
+        font_changed = (new_font_family != old_font_family) or (new_font_scale != old_font_scale)
 
-            # 업무(Work) 설정
-            if "doc_reply_settings" in dialog.result:
-                from taskcalendar import doc_reply
-                doc_reply.save_settings(self.repository, dialog.result["doc_reply_settings"])
-            if "work_enable_context_menu" in dialog.result:
-                new_ctx = bool(dialog.result["work_enable_context_menu"])
-                old_ctx = self.repository.get_setting("work_enable_context_menu", "0") == "1"
-                self.repository.set_setting("work_enable_context_menu", "1" if new_ctx else "0")
-                if new_ctx != old_ctx:
-                    from taskcalendar.desktop_services import register_explorer_context_menus, unregister_explorer_context_menus
-                    if new_ctx:
-                        register_explorer_context_menus()
-                    else:
-                        unregister_explorer_context_menus()
-            if "work_copy_attachments_default" in dialog.result:
-                self.repository.set_setting("work_copy_attachments_default", "1" if dialog.result["work_copy_attachments_default"] else "0")
-            if "work_delete_attachments_default" in dialog.result:
-                self.repository.set_setting("work_delete_attachments_default", "1" if dialog.result["work_delete_attachments_default"] else "0")
-            if "work_default_cycle" in dialog.result:
-                self.repository.set_setting("work_default_cycle", str(dialog.result["work_default_cycle"]))
-            if "task_strikeout_completed" in dialog.result:
-                new_strike = bool(dialog.result["task_strikeout_completed"])
-                self.repository.set_setting("task_strikeout_completed", "1" if new_strike else "0")
-                if getattr(self, "_task_manager_dialog", None) is not None:
-                    if hasattr(self._task_manager_dialog, "update_settings"):
-                        self._task_manager_dialog.update_settings()
+        # 업무(Work) 설정
+        if "doc_reply_settings" in result:
+            from taskcalendar import doc_reply
+            doc_reply.save_settings(self.repository, result["doc_reply_settings"])
+        if "work_copy_attachments_default" in result:
+            self.repository.set_setting("work_copy_attachments_default", "1" if result["work_copy_attachments_default"] else "0")
+        if "work_delete_attachments_default" in result:
+            self.repository.set_setting("work_delete_attachments_default", "1" if result["work_delete_attachments_default"] else "0")
+        if "work_default_cycle" in result:
+            self.repository.set_setting("work_default_cycle", str(result["work_default_cycle"]))
+        if "task_strikeout_completed" in result:
+            new_strike = bool(result["task_strikeout_completed"])
+            self.repository.set_setting("task_strikeout_completed", "1" if new_strike else "0")
+            if getattr(self, "_task_manager_dialog", None) is not None:
+                if hasattr(self._task_manager_dialog, "update_settings"):
+                    self._task_manager_dialog.update_settings()
 
-            if "desktop_widget_enabled" in dialog.result:
-                new_widget_enabled = bool(dialog.result["desktop_widget_enabled"])
-                new_pinned = bool(dialog.result.get("desktop_widget_pinned", True))
-                new_locked = bool(dialog.result.get("desktop_widget_locked", False))
-                new_opacity = int(dialog.result.get("desktop_widget_opacity", 85))
+        if "desktop_widget_enabled" in result:
+            new_widget_enabled = bool(result["desktop_widget_enabled"])
+            new_pinned = bool(result.get("desktop_widget_pinned", True))
+            new_locked = bool(result.get("desktop_widget_locked", False))
+            new_opacity = int(result.get("desktop_widget_opacity", 85))
 
-                self.repository.set_setting("desktop_widget_enabled", "1" if new_widget_enabled else "0")
-                self.repository.set_setting("desktop_widget_pinned", "1" if new_pinned else "0")
-                self.repository.set_setting("desktop_widget_locked", "1" if new_locked else "0")
-                self.repository.set_setting("desktop_widget_opacity", str(new_opacity))
+            self.repository.set_setting("desktop_widget_enabled", "1" if new_widget_enabled else "0")
+            self.repository.set_setting("desktop_widget_pinned", "1" if new_pinned else "0")
+            self.repository.set_setting("desktop_widget_locked", "1" if new_locked else "0")
+            self.repository.set_setting("desktop_widget_opacity", str(new_opacity))
 
-                if getattr(self, "_desktop_widget", None) is not None:
-                    self._desktop_widget.is_pinned = new_pinned
-                    self._desktop_widget.is_locked = new_locked
-                    self._desktop_widget.opacity_pct = new_opacity
-                    self._desktop_widget.btn_lock.setText("🔒" if new_locked else "🔓")
-                    if hasattr(self._desktop_widget, "slider_opacity"):
-                        self._desktop_widget.slider_opacity.setValue(new_opacity)
-                    self._desktop_widget.apply_theme()
-                    self._desktop_widget.refresh_calendar()
-                    self._desktop_widget._apply_desktop_zorder()
+            if getattr(self, "_desktop_widget", None) is not None:
+                self._desktop_widget.is_pinned = new_pinned
+                self._desktop_widget.is_locked = new_locked
+                self._desktop_widget.opacity_pct = new_opacity
+                self._desktop_widget.btn_lock.setText("🔒" if new_locked else "🔓")
+                if hasattr(self._desktop_widget, "slider_opacity"):
+                    self._desktop_widget.slider_opacity.setValue(new_opacity)
+                self._desktop_widget.apply_theme()
+                self._desktop_widget.refresh_calendar()
+                self._desktop_widget._apply_desktop_zorder()
 
-                self._toggle_desktop_widget(new_widget_enabled)
+            self._toggle_desktop_widget(new_widget_enabled)
 
-            if not self._sticker_animation_enabled:
-                self._sticker_animation_state.clear()
-            self.repository.save()
-            if font_changed:
-                self._apply_ui_font()
-            if not applied or current_auto_start != requested_auto_start:
-                QMessageBox.warning(
-                    self,
-                    "자동 시작 설정",
-                    "윈도우 자동 시작 설정 적용에 실패했습니다.\n보안 정책 또는 권한을 확인해 주세요.",
-                )
-            self._holidays_fixed, self._holidays_yearly = self._load_holidays()
-            self.refresh()
-            if getattr(self, "_work_manager_dialog", None) is not None:
-                self._work_manager_dialog.apply_palette(self.palette)
+        if not self._sticker_animation_enabled:
+            self._sticker_animation_state.clear()
+        self.repository.save()
+        if font_changed:
+            self._apply_ui_font()
+        if not applied or current_auto_start != requested_auto_start:
+            QMessageBox.warning(
+                self,
+                "자동 시작 설정",
+                "윈도우 자동 시작 설정 적용에 실패했습니다.\n보안 정책 또는 권한을 확인해 주세요.",
+            )
+        self._holidays_fixed, self._holidays_yearly = self._load_holidays()
+        self.refresh()
+        if getattr(self, "_work_manager_dialog", None) is not None:
+            self._work_manager_dialog.apply_palette(self.palette)
 
     def switch_to_window(self, name: str) -> None:
         """맨 위 탭 전환: 'calendar' / 'memo' / 'doc' / 'work' 화면을 아래에 보여 주고 창을 앞으로 가져온다."""
@@ -7973,6 +8119,8 @@ class MainWindow(QMainWindow):
             page.reload_tasks()
         elif name == "work":
             page.apply_palette(self.palette)
+            if hasattr(page, "_refresh_work_documents_list"):
+                page._refresh_work_documents_list()
         elif name == "memo":
             self._render_memo_page()
         self._bring_main_window_forward()
@@ -8085,11 +8233,31 @@ class MainWindow(QMainWindow):
         self.switch_to_window("doc")
 
     def _prewarm_work_manager(self) -> None:
-        """업무 탭(과 한글 에디터 엔진)을 미리 만들어 두어 처음 누를 때 바로 열리게 한다."""
+        """가벼운 문서·메모 탭을 먼저 준비하고, 무거운 업무(WebEngine) 탭은 1.5초 뒤 지연 로딩한다."""
+        QTimer.singleShot(150, self._prewarm_doc_page)
+        QTimer.singleShot(350, self._prewarm_memo_page)
+        QTimer.singleShot(1500, self._prewarm_work_page)
+
+    def _prewarm_work_page(self) -> None:
         try:
-            self._ensure_page("work")
+            if "work" not in self._pages:
+                self._ensure_page("work")
         except Exception:
             logger.debug("Failed to prewarm work manager")
+
+    def _prewarm_doc_page(self) -> None:
+        try:
+            if "doc" not in self._pages:
+                self._ensure_page("doc")
+        except Exception:
+            logger.debug("Failed to prewarm doc page")
+
+    def _prewarm_memo_page(self) -> None:
+        try:
+            if not getattr(self, "_memo_board_cards", None):
+                self._render_memo_page()
+        except Exception:
+            logger.debug("Failed to prewarm memo page")
 
     def _open_work_manager(self) -> None:
         """[업무] 탭으로 이동"""
@@ -8136,33 +8304,6 @@ class MainWindow(QMainWindow):
 
             logger.info(f"[receive_external_entry] Received: {data}")
             action = data.get("action", "add")
-            if action in ("import_work", "attach_work", "import_work_folder", "attach_work_folder"):
-                file_path = data.get("file_path", "")
-                folder_path = data.get("folder_path", "")
-                target_path = folder_path if folder_path else file_path
-                # 캘린더가 이미 떠 있으면 앞으로 끌어올리지 않음 (열려 있는 문서목록창이 캘린더 뒤로 가려지는 문제 방지)
-                if self.isMinimized() or not self.isVisible():
-                    self._restore_window_state()
-
-                self._open_work_manager()
-                dlg = getattr(self, "_work_manager_dialog", None)
-                if dlg and target_path:
-                    dlg.show()
-                    dlg.raise_()
-                    dlg.activateWindow()
-                    try:
-                        force_window_to_foreground(int(self.winId()))  # 업무는 한 창 안의 탭
-                    except Exception:
-                        pass
-                    if action == "import_work":
-                        QTimer.singleShot(200, lambda: dlg.import_document_file(target_path))
-                    elif action == "attach_work":
-                        QTimer.singleShot(200, lambda: dlg.import_attachment_file(target_path))
-                    elif action == "import_work_folder":
-                        QTimer.singleShot(200, lambda: dlg.import_work_folder(target_path))
-                    elif action == "attach_work_folder":
-                        QTimer.singleShot(200, lambda: dlg.import_attachment_folder(target_path))
-                return
             # 모든 외부 신호(등록, 백업, 가져오기 등) 수신 시 창을 즉시 정상화 및 포그라운드로 복원
             if self.isMinimized() or not self.isVisible():
                 self._restore_window_state()

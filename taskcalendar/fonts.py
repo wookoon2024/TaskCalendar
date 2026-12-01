@@ -159,9 +159,14 @@ def scale_px(value: float) -> int:
     return max(1, round(value * _scale))
 
 
+_SCALED_MARKER = "/*_tc_scaled_*/"
+
+
 def scale_qss(qss: str) -> str:
     """QSS 문자열의 font-size 값만 배율에 맞게 환산한다."""
     if not qss or _scale == 1.0 or "font-size" not in qss:
+        return qss
+    if _SCALED_MARKER in qss:
         return qss
 
     def replace(match: re.Match) -> str:
@@ -174,7 +179,7 @@ def scale_qss(qss: str) -> str:
         return f"font-size: {text}{unit}"
 
     try:
-        return _FONT_SIZE_RE.sub(replace, qss)
+        return _FONT_SIZE_RE.sub(replace, qss) + _SCALED_MARKER
     except Exception:
         return qss
 
