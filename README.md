@@ -14,7 +14,7 @@
 
 ## ▶️ 시연영상 (48초)
 
-[![바로업무 시연영상](https://cdn.jsdelivr.net/gh/wookoon2024/TaskCalendar@main/docs/media/demo.gif)](https://cdn.jsdelivr.net/gh/wookoon2024/TaskCalendar@main/docs/media/demo.mp4)
+[![바로업무 시연영상](https://cdn.jsdelivr.net/gh/wookoon2024/TaskCalendar@main/docs/media/demo_preview.gif)](https://cdn.jsdelivr.net/gh/wookoon2024/TaskCalendar@main/docs/media/demo.mp4)
 
 고화질 영상(MP4): [demo.mp4](https://cdn.jsdelivr.net/gh/wookoon2024/TaskCalendar@main/docs/media/demo.mp4) · 소개 자료: [상세페이지](https://cdn.jsdelivr.net/gh/wookoon2024/TaskCalendar@main/docs/media/detail.png) · [v2.3 요약](https://cdn.jsdelivr.net/gh/wookoon2024/TaskCalendar@main/docs/media/detail_summary.png)
 
