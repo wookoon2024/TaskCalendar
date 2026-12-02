@@ -14,9 +14,9 @@
 
 ## ▶️ 시연영상 (48초)
 
-[![바로업무 시연영상](docs/media/demo.gif)](docs/media/demo.mp4)
+[![바로업무 시연영상](https://cdn.jsdelivr.net/gh/wookoon2024/TaskCalendar@main/docs/media/demo.gif)](https://cdn.jsdelivr.net/gh/wookoon2024/TaskCalendar@main/docs/media/demo.mp4)
 
-고화질 영상(MP4): [demo.mp4](docs/media/demo.mp4) · 소개 자료: [상세페이지](docs/media/detail.png) · [v2.3 요약](docs/media/detail_summary.png)
+고화질 영상(MP4): [demo.mp4](https://cdn.jsdelivr.net/gh/wookoon2024/TaskCalendar@main/docs/media/demo.mp4) · 소개 자료: [상세페이지](https://cdn.jsdelivr.net/gh/wookoon2024/TaskCalendar@main/docs/media/detail.png) · [v2.3 요약](https://cdn.jsdelivr.net/gh/wookoon2024/TaskCalendar@main/docs/media/detail_summary.png)
 
 ---
 
@@ -27,27 +27,27 @@
 * 반복 일정(매일·매주·매월·매년, 음력 매년), 사전 알림, 스티커로 꾸미기
 * 그날 접수한 문서를 `문서 N건`으로 표시 — 누르면 문서 탭에서 해당 문서가 바로 선택됨
 
-![캘린더](docs/media/calendar.png)
+![캘린더](https://cdn.jsdelivr.net/gh/wookoon2024/TaskCalendar@main/docs/media/calendar.png)
 
 ### 📄 문서
 * 접수 문서를 분류·상태·기간별로 관리하고, 회신기한과 D-day 표시
 * 회신기한은 캘린더에 회신 일정으로 자동 등록
 * 크롬 확장프로그램으로 웹 화면(온나라 등)의 내용을 우클릭 한 번에 일정·문서·메모로 보내기 (`Ctrl + Shift + K`)
 
-![문서](docs/media/documents.png)
+![문서](https://cdn.jsdelivr.net/gh/wookoon2024/TaskCalendar@main/docs/media/documents.png)
 
 ### 📝 메모
 * 포스트잇처럼 바탕화면에 띄워 두는 메모, 그룹으로 묶기, 항상 위 고정·투명도
 * 이미지 붙여넣기, 파일 첨부, 체크리스트
 
-![메모](docs/media/memo.png)
+![메모](https://cdn.jsdelivr.net/gh/wookoon2024/TaskCalendar@main/docs/media/memo.png)
 
 ### 🗂️ 업무 (인수인계)
 * 업무별 매뉴얼을 한글(HWPX) 문서로 작성 — 내장 한글 편집기 사용
 * 업무 분류가 실제 폴더(`work/<탭>/<분류>/<업무명>.hwpx`)라서 탐색기에서도 그대로 열람
 * 업무마다 관련 일정·문서·북마크·첨부파일을 한곳에 모으고, 폴더째 내보내기·불러오기로 인수인계
 
-![업무](docs/media/work.png)
+![업무](https://cdn.jsdelivr.net/gh/wookoon2024/TaskCalendar@main/docs/media/work.png)
 
 ### 그 밖에
 날짜 계산기(D-day·영업일·만 나이), 민원 처리기한 계산기, 전역 단축키(`Ctrl+Shift+C` 캘린더, `Ctrl+Shift+M` 빠른 메모), 스킨·글꼴 크기 설정, 자동 백업·엑셀 내보내기
