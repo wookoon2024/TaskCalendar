@@ -15,6 +15,7 @@ if sys.platform == "win32" and hasattr(os, "add_dll_directory"):
     except Exception:
         pass
 
-__version__ = "v2.3.27"
-APP_VERSION = __version__
+from taskcalendar.app_version import APP_VERSION  # noqa: E402
+
+__version__ = APP_VERSION
 

@@ -1,4 +1,24 @@
-# 바로업무 (TaskCalendar) v2.3.0 (2026-11-17)
+# 바로업무 (TaskCalendar) v2.3.27 (2026-12-02)
+
+## ⬇️ 다운로드 (최신 v2.3.27)
+
+| 받을 파일 | 설명 |
+| --- | --- |
+| **[calendar.zip](https://github.com/wookoon2024/TaskCalendar/releases/latest/download/calendar.zip)** (약 170MB) | 바로업무 실행 파일. 압축을 풀고 `calendar.exe`를 더블클릭하면 바로 실행됩니다 (설치 불필요). |
+| **[chrome_extension.zip](https://github.com/wookoon2024/TaskCalendar/releases/latest/download/chrome_extension.zip)** | 크롬 확장프로그램. 압축을 푼 뒤 크롬 `chrome://extensions` → 개발자 모드 켜기 → **압축해제된 확장 프로그램 로드**에서 푼 폴더를 고릅니다. |
+
+* 처음 실행할 때는 압축을 푸느라 수십 초가 걸릴 수 있습니다.
+* 지난 버전은 [Releases](https://github.com/wookoon2024/TaskCalendar/releases) 에서 받을 수 있습니다.
+
+## ▶️ 시연영상 (48초)
+
+[![바로업무 시연영상](docs/media/demo.gif)](docs/media/demo.mp4)
+
+* 위 화면은 자동 재생되는 미리보기입니다. 고화질 영상(1920×1080, MP4)은 [여기](docs/media/demo.mp4)에서 보거나 받을 수 있습니다.
+* 상세 소개: [상세페이지](docs/media/detail.png) · [v2.3 요약](docs/media/detail_summary.png)
+
+---
+
 
 > **[2026 공공 AI 대전환 챌린지 세션 2] 지정과제 ① 「업무바통(인수인계)」 공식 제출 산출물**  
 > **저장소 토픽(Topics):** `2026 공공 AI 대전환 챌린지 세션2`  
@@ -10,12 +30,11 @@
 
 ## 🏛️ 심사위원 전용 3분 퀵 스타트 가이드 (Quick Start)
 
-본 산출물은 별도의 파이썬 또는 데이터베이스 설치 없이 **무설치 포터블 실행 파일(`바로업무.exe`)** 하나로 즉시 평가 및 시연이 가능하도록 구성되어 있습니다.
+본 산출물은 별도의 파이썬 또는 데이터베이스 설치 없이 **무설치 포터블 실행 파일(`calendar.exe`)** 하나로 즉시 평가 및 시연이 가능하도록 구성되어 있습니다.
 
 ### 1. 실행 파일 위치
-* **GitHub 저장소에는 소스코드만 있습니다.** 실행 파일(`바로업무.exe`, 약 200MB)은 GitHub 파일 크기 제한(100MB)으로 포함하지 않습니다.
-* 실행 파일은 공공 GitLab 저장소의 [`공모전_제출자료_261020/02_실행프로그램(무설치)/`](https://gitlab.aigov.go.kr/westock/TaskCalendar) 폴더에서 받거나, 아래 [실행 방법](#실행-방법)대로 직접 빌드합니다.
-* `바로업무.exe`를 더블클릭하면 메인 캘린더가 열립니다. 단일 실행 파일이 임시 폴더에 압축을 풀기 때문에 최초 실행은 수십 초가 걸릴 수 있습니다.
+* **다운로드:** 맨 위 다운로드 표의 [`calendar.zip`](https://github.com/wookoon2024/TaskCalendar/releases/latest/download/calendar.zip) (실행 파일) · [`chrome_extension.zip`](https://github.com/wookoon2024/TaskCalendar/releases/latest/download/chrome_extension.zip) (크롬 확장프로그램)
+* 압축을 풀고 `calendar.exe`를 더블클릭하면 메인 캘린더가 열립니다. 단일 실행 파일이 임시 폴더에 압축을 풀기 때문에 최초 실행은 수십 초가 걸릴 수 있습니다.
 * 참가신청서·구동안내서·시연영상은 안내서에 따라 이메일(databus@nia.or.kr)로 제출하며, 이 저장소에는 소스코드·실행 파일·실행에 필요한 모의자료만 등록합니다.
 
 ---

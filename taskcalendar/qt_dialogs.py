@@ -71,7 +71,7 @@ from taskcalendar.models import (
     calculate_next_alarm_trigger,
     calculate_upcoming_alarm_triggers,
 )
-from taskcalendar import APP_VERSION
+from taskcalendar.app_version import APP_VERSION
 from taskcalendar.themes import THEME_LABELS
 from taskcalendar.qt_styles import dialog_stylesheet, get_input_text, resolve_palette
 from taskcalendar.desktop_services import _parse_hotkey, default_shortcut, default_memo_shortcut, default_work_shortcut, normalize_shortcut

@@ -71,7 +71,7 @@ from taskcalendar.desktop_services import (
     set_startup_enabled,
 )
 from taskcalendar.excel_io import export_entries_to_excel, import_entries_from_excel
-from taskcalendar import APP_VERSION
+from taskcalendar.app_version import APP_VERSION
 from taskcalendar.ui_common import memo_display_title, style_menu
 from taskcalendar import fonts
 from taskcalendar.fonts import font_family_css, scale_px
@@ -3139,7 +3139,6 @@ class MainWindow(QMainWindow):
     def _toggle_page(self, name: str) -> None:
         if self.current_page_name() == name and self.isVisible() and self._is_window_in_foreground(self):
             self.hide()
-            QTimer.singleShot(0, self._maintain_memos_on_calendar_minimize)
             return
         self.switch_to_window(name)
 
@@ -3157,8 +3156,6 @@ class MainWindow(QMainWindow):
         # 맨 앞에 있을 때만 숨김 (다른 창 뒤에 가려져 있으면 앞으로 올림)
         if self._is_window_in_foreground(self):
             self.hide()
-            # 캘린더가 숨겨질 때 보던 메모가 다른 앱 뒤로 숨지 않도록 포그라운드 유지
-            QTimer.singleShot(0, self._maintain_memos_on_calendar_minimize)
             return
         self._restore_window_state()
 
@@ -8804,41 +8801,6 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-    def _maintain_memos_on_calendar_minimize(self) -> None:
-        """캘린더 최소화/숨김 시 활성 메모가 다른 외부 프로그램 창 뒤로 숨지 않도록 포그라운드 및 최상단 유지"""
-        visible_memos = [
-            dlg for dlg in list(getattr(self, "_active_memo_dialogs", {}).values()) + list(getattr(self, "_active_group_dialogs", {}).values())
-            if dlg and dlg.isVisible()
-        ]
-        if not visible_memos:
-            return
-
-        target_dlg = getattr(self, "_last_active_memo_dlg", None)
-        if target_dlg not in visible_memos:
-            target_dlg = visible_memos[-1]
-
-        try:
-            from taskcalendar.desktop_services import force_window_to_foreground
-            force_window_to_foreground(int(target_dlg.winId()))
-        except Exception:
-            target_dlg.raise_()
-            target_dlg.activateWindow()
-
-        try:
-            user32 = ctypes.windll.user32
-            SWP_NOMOVE = 0x0002
-            SWP_NOSIZE = 0x0001
-            SWP_NOACTIVATE = 0x0010
-            for dlg in visible_memos:
-                if dlg is not target_dlg:
-                    try:
-                        h = int(dlg.winId())
-                        user32.SetWindowPos(ctypes.c_void_p(h), ctypes.c_void_p(0), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-
     def _keep_calendar_below_memos(self) -> None:
         """메모/그룹 창은 표시 상태/위치를 그대로 둔 채, 캘린더 창만 그 아래로 내린다.
 
@@ -9119,10 +9081,6 @@ class MainWindow(QMainWindow):
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
         if event.type() == QEvent.Type.WindowStateChange:
-            if self.isMinimized():
-                # 캘린더가 최소화될 때 작업 중이던 메모가 다른 외부 프로그램 창 뒤로 숨지 않도록 포그라운드 유지
-                QTimer.singleShot(0, self._maintain_memos_on_calendar_minimize)
-                QTimer.singleShot(50, self._maintain_memos_on_calendar_minimize)
             if not self.isMaximized() and not self.isMinimized():
                 QTimer.singleShot(0, self._fix_unmaximized_size)
             QTimer.singleShot(0, self._remember_window_state)
@@ -9261,9 +9219,6 @@ class MainWindow(QMainWindow):
             self.repository.set_setting("topbar_window_controls", "1" if getattr(self, "_window_controls_visible", True) else "0")
             self._flush_repository_save()
             self.hide()
-            # 캘린더 창이 닫힐 때(트레이 숨김), 띄워둔 메모들이 다른 외부 창 뒤로 가려지지 않도록 포그라운드 유지
-            QTimer.singleShot(0, self._maintain_memos_on_calendar_minimize)
-            QTimer.singleShot(50, self._maintain_memos_on_calendar_minimize)
             event.ignore()
             return
         self._on_app_about_to_quit()
