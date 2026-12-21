@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QTabWidget,
     QTimeEdit,
+    QGraphicsOpacityEffect,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -1884,12 +1885,14 @@ class EntryDialog(QDialog):
         up_button.setObjectName("stepButton")
         up_button.setText("▲")
         up_button.setFixedSize(button_width, 14)
+        up_button.clicked.connect(lambda: self._release_all_day_for(field))
         up_button.clicked.connect(field.stepUp)
 
         down_button = QToolButton()
         down_button.setObjectName("stepButton")
         down_button.setText("▼")
         down_button.setFixedSize(button_width, 14)
+        down_button.clicked.connect(lambda: self._release_all_day_for(field))
         down_button.clicked.connect(field.stepDown)
 
         button_layout.addWidget(up_button)
@@ -1968,8 +1971,30 @@ class EntryDialog(QDialog):
         self.setFixedHeight(target_height)
 
     def _toggle_all_day(self) -> None:
-        self.start_time.setEnabled(not self.all_day.isChecked())
-        self.end_time.setEnabled(not self.all_day.isChecked())
+        # 시간 칸을 잠그면(setEnabled(False)) 눌러도 아무 반응이 없어 "입력이 안 된다"고 느끼므로,
+        # 종일일 때는 흐리게만 보이고 시간 칸을 누르거나 숫자·▲▼를 쓰면 종일을 풀어 바로 입력되게 한다.
+        dim = self.all_day.isChecked()
+        for field in (self.start_time, self.end_time):
+            if not getattr(field, "_all_day_filter", False):
+                field.installEventFilter(self)
+                if field.lineEdit() is not None:
+                    field.lineEdit().installEventFilter(self)
+                field._all_day_filter = True
+            if dim:
+                effect = QGraphicsOpacityEffect(field)
+                effect.setOpacity(0.45)
+                field.setGraphicsEffect(effect)
+            else:
+                field.setGraphicsEffect(None)
+            field.setToolTip("누르거나 시간을 입력하면 '종일'이 풀립니다" if dim else "")
+
+    def _release_all_day_for(self, field) -> None:
+        """종일 상태에서 시간 칸을 쓰려 하면 종일을 푼다."""
+        all_day = getattr(self, "all_day", None)
+        if all_day is None or not all_day.isChecked():
+            return
+        if field in (getattr(self, "start_time", None), getattr(self, "end_time", None)):
+            all_day.setChecked(False)
 
     def _toggle_month_end(self) -> None:
         checked = self.recurrence_month_end_check.isChecked()
@@ -2647,6 +2672,19 @@ class EntryDialog(QDialog):
             self._collapsed_width = snapped_geom.width()
 
     def eventFilter(self, watched, event) -> bool:
+        all_day = getattr(self, "all_day", None)
+        if all_day is not None and all_day.isChecked():
+            for field in (getattr(self, "start_time", None), getattr(self, "end_time", None)):
+                if field is None or watched not in (field, field.lineEdit()):
+                    continue
+                et = event.type()
+                if et == QEvent.Type.MouseButtonPress:
+                    self._release_all_day_for(field)
+                elif et == QEvent.Type.KeyPress and (event.text().isdigit() or event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down)):
+                    self._release_all_day_for(field)
+                elif et == QEvent.Type.Wheel:
+                    return True  # 종일일 때 마우스 휠로 흐린 시간 값이 몰래 바뀌지 않게
+                break
         if self.entry_type == EntryType.MEMO and watched in (getattr(self, "header", None), getattr(self, "content_wrap", None)):
             if event.type() == QEvent.Type.MouseMove:
                 if event.buttons() & Qt.MouseButton.LeftButton:

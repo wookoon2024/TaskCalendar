@@ -532,6 +532,13 @@ def dialog_stylesheet(p: dict[str, str]) -> str:
         color: {text};
         font-weight: 700;
     }}
+    /* ▲▼ 버튼을 숨긴(NoButtons) 날짜·시간 칸: PySide6 6.12 는 테두리·여백 스타일이 있으면 숨긴 버튼이
+       칸 너비를 다 차지해 안쪽 입력칸이 1px 로 줄어 시간이 안 보이고 입력도 안 된다. 버튼 너비를 0 으로 둔다. */
+    QAbstractSpinBox[buttonSymbols="2"]::up-button, QAbstractSpinBox[buttonSymbols="2"]::down-button {{
+        subcontrol-origin: border;
+        width: 0px;
+        border: none;
+    }}
     QComboBox:disabled, QFontComboBox:disabled, QDateEdit:disabled, QTimeEdit:disabled, QSpinBox:disabled {{
         background: {panel_alt};
         color: {muted};
