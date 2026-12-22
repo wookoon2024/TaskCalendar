@@ -49,6 +49,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
 )
 
+from taskcalendar.edition import IS_LITE
 from taskcalendar.fonts import font_family_css, make_ui_font, make_ui_font_like, scale_px, ui_font_family
 from taskcalendar import doc_reply
 from taskcalendar.models import CalendarEntry, EntryType
@@ -1294,6 +1295,10 @@ class TaskEditDialog(QDialog):
         self.btn_select_work.clicked.connect(self._open_work_link_dialog)
         work_row.addWidget(self.btn_select_work)
         grid.addLayout(work_row, 7, 1, 1, 3)
+        if IS_LITE:
+            # Lite 판에는 업무 화면이 없으므로 '관련 업무' 줄을 숨긴다
+            for w in (lbl_work, self.lbl_linked_works, self.btn_select_work):
+                w.hide()
 
         layout.addLayout(grid, 1)
 
@@ -1911,6 +1916,8 @@ class TaskManagerDialog(QDialog):
             btn.setFixedHeight(24)
             btn.setCursor(Qt.PointingHandCursor)
             bulk_layout.addWidget(btn)
+        if IS_LITE:
+            self.btn_bulk_link.hide()
         self.bulk_bar.setVisible(False)
         tabs_bar.addWidget(self.bulk_bar, 0, Qt.AlignVCenter)
 
@@ -4117,9 +4124,12 @@ class TaskManagerDialog(QDialog):
             act_edit = menu.addAction("상세 수정 창 열기")
             menu.addSeparator()
 
-            # 관련 업무 연결 (문서 ↔ 업무 양방향)
-            act_link_work = menu.addAction("관련 업무 연결...")
-            menu.addSeparator()
+            # 관련 업무 연결 (문서 ↔ 업무 양방향) — Lite 판에는 업무 화면이 없어 메뉴를 넣지 않음
+            if IS_LITE:
+                act_link_work = object()  # 어떤 메뉴 결과와도 같지 않은 값 (취소 시 None 과 겹치지 않게)
+            else:
+                act_link_work = menu.addAction("관련 업무 연결...")
+                menu.addSeparator()
 
             # 단일 항목 분류 변경 서브메뉴
             cats = get_task_categories(self.repository)
@@ -4192,8 +4202,11 @@ class TaskManagerDialog(QDialog):
 
             menu.addSeparator()
 
-            act_link_work = menu.addAction(f"관련 업무 일괄 연결 ({count}개)...")
-            menu.addSeparator()
+            if IS_LITE:
+                act_link_work = object()
+            else:
+                act_link_work = menu.addAction(f"관련 업무 일괄 연결 ({count}개)...")
+                menu.addSeparator()
             act_del = menu.addAction(f"선택한 업무 일괄 삭제 ({count}개)")
 
             action = menu.exec(global_pos)

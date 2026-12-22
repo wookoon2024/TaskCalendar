@@ -8,6 +8,7 @@
 | 받을 파일 | 설명 |
 | --- | --- |
 | **[calendar.zip](https://github.com/wookoon2024/TaskCalendar/releases/latest/download/calendar.zip)** (약 170MB) | 실행 파일. 압축을 풀고 `calendar.exe`를 실행합니다. 처음 실행은 수십 초 걸릴 수 있습니다. |
+| **[calendar_lite.zip](https://github.com/wookoon2024/TaskCalendar/releases/latest/download/calendar_lite.zip)** (약 50MB) | Lite 판. 업무(인수인계) 탭과 내장 한글 편집기·웹 엔진을 뺀 가벼운 판(캘린더·메모·문서). 압축을 풀고 `calendar_lite.exe`를 실행합니다. 둘 중 하나만 받으면 됩니다. |
 | **[chrome_extension.zip](https://github.com/wookoon2024/TaskCalendar/releases/latest/download/chrome_extension.zip)** | 크롬 확장프로그램. 압축을 풀고 `chrome://extensions` → 개발자 모드 → **압축해제된 확장 프로그램 로드**에서 푼 폴더를 고릅니다. |
 
 지난 버전과 변경 내용은 [Releases](https://github.com/wookoon2024/TaskCalendar/releases)에 있습니다.
@@ -84,6 +85,7 @@
 pip install -r requirements.txt
 python main.py          # 소스로 실행
 python build_exe.py     # dist\calendar.exe 와 dist\chrome_extension.zip 생성
+python build_exe.py --lite   # Lite 판: dist\calendar_lite.exe (업무 기능·한글 편집기·WebEngine 제외)
 ```
 
 * Python 3.14, PySide6 기반입니다.

@@ -73,6 +73,7 @@ from taskcalendar.models import (
     calculate_upcoming_alarm_triggers,
 )
 from taskcalendar.app_version import APP_VERSION
+from taskcalendar.edition import EDITION_SUFFIX, IS_LITE
 from taskcalendar.themes import THEME_LABELS
 from taskcalendar.qt_styles import dialog_stylesheet, get_input_text, resolve_palette
 from taskcalendar.desktop_services import _parse_hotkey, default_shortcut, default_memo_shortcut, default_work_shortcut, normalize_shortcut
@@ -6392,7 +6393,7 @@ class SettingsDialog(QDialog):
         title = QLabel("환경설정")
         title.setObjectName("title")
         title_row.addWidget(title)
-        ver_badge = QLabel(APP_VERSION)
+        ver_badge = QLabel(f"{APP_VERSION}{EDITION_SUFFIX}")
         ver_badge.setStyleSheet(f"font-size: 11px; font-weight: bold; color: {self.palette['muted']}; padding: 2px 6px; background: {self.palette['panel_alt']}; border-radius: 4px;")
         title_row.addWidget(ver_badge)
         title_row.addStretch(1)
@@ -6428,6 +6429,8 @@ class SettingsDialog(QDialog):
             item.setData(Qt.UserRole, idx)
             item.setSizeHint(QSize(150, 38))
             self.nav_list.addItem(item)
+            if IS_LITE and idx == 4:
+                item.setHidden(True)  # Lite 판에는 업무 화면이 없어 업무 설정도 숨김
             
         body_layout.addWidget(self.nav_list)
 
@@ -7136,6 +7139,8 @@ class SettingsDialog(QDialog):
         self.work_shortcut_status_label.setObjectName("subtitle")
         sc_work_layout.addWidget(self.work_shortcut_status_label)
         pg_sc_layout.addWidget(sc_work_card)
+        if IS_LITE:
+            sc_work_card.hide()
 
         self.shortcut_ctrl_check.toggled.connect(self._on_cal_shortcut_changed)
         self.shortcut_shift_check.toggled.connect(self._on_cal_shortcut_changed)
@@ -7597,7 +7602,7 @@ class SettingsDialog(QDialog):
             self.nav_list.setCurrentRow(2)
         elif initial_tab in ("doc", "document"):
             self.nav_list.setCurrentRow(3)
-        elif initial_tab in ("work", "work_manager"):
+        elif initial_tab in ("work", "work_manager") and not IS_LITE:
             self.nav_list.setCurrentRow(4)
         elif initial_tab == "skin":
             self.nav_list.setCurrentRow(5)

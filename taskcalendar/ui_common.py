@@ -19,6 +19,13 @@ BUTTON_SIZES: dict[str, tuple[int, int]] = {"S": (24, 11), "M": (30, 12), "L": (
 BUTTON_RADIUS = 6
 
 WINDOW_TITLES = {"calendar": "캘린더", "memo": "메모", "doc": "문서", "work": "업무"}
+try:
+    from taskcalendar.edition import IS_LITE as _IS_LITE
+except Exception:
+    _IS_LITE = False
+if _IS_LITE:
+    # Lite 판에는 업무(인수인계) 화면이 없다. 탭·전환 대상에서 뺀다.
+    WINDOW_TITLES.pop("work", None)
 BAND_HEIGHT = 40  # 세 창 맨 위 띠의 높이
 
 

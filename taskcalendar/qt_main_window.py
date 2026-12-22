@@ -72,6 +72,13 @@ from taskcalendar.desktop_services import (
 )
 from taskcalendar.excel_io import export_entries_to_excel, import_entries_from_excel
 from taskcalendar.app_version import APP_VERSION
+from taskcalendar.edition import EDITION_SUFFIX, IS_LITE
+
+
+class _LiteSkip(Exception):
+    """Lite 판에서 업무 전용 초기화를 건너뛸 때 쓴다."""
+
+
 from taskcalendar.ui_common import memo_display_title, style_menu
 from taskcalendar import fonts
 from taskcalendar.fonts import font_family_css, scale_px
@@ -1709,7 +1716,7 @@ class MainWindow(QMainWindow):
         self._did_memo_restore = False
         self._current_applied_theme: str | None = None
 
-        self.setWindowTitle(f"바로업무 {APP_VERSION} - 캘린더")
+        self.setWindowTitle(f"바로업무{EDITION_SUFFIX} {APP_VERSION} - 캘린더")
         self.setWindowIcon(app_icon())
         self.resize(1024, 640)
         self.setMinimumSize(980, 620)
@@ -1816,7 +1823,7 @@ class MainWindow(QMainWindow):
         self.memo_tab_button = self.window_switcher.tab_buttons["memo"]
         self.doc_button = self.window_switcher.tab_buttons["doc"]
         self.task_button = self.doc_button  # 호환성 유지
-        self.work_button = self.window_switcher.tab_buttons["work"]
+        self.work_button = self.window_switcher.tab_buttons.get("work")  # Lite 판에는 없음
         self.service_button = self.window_switcher.service_button
 
         # 2줄째: 캘린더 전용 조작 줄
@@ -2606,14 +2613,16 @@ class MainWindow(QMainWindow):
         add_memo_action.triggered.connect(self._open_add_memo_from_tray)
         add_doc_action = menu.addAction("새 문서 추가")
         add_doc_action.triggered.connect(self._open_add_doc_from_tray)
-        add_work_action = menu.addAction("새 업무 추가")
-        add_work_action.triggered.connect(self._open_add_work_from_tray)
+        if not IS_LITE:
+            add_work_action = menu.addAction("새 업무 추가")
+            add_work_action.triggered.connect(self._open_add_work_from_tray)
         memo_open_action = menu.addAction("메모 열기")
         memo_open_action.triggered.connect(self._open_memo_from_tray)
         doc_open_action = menu.addAction("문서 관리 열기")
         doc_open_action.triggered.connect(self._open_document_from_tray)
-        work_open_action = menu.addAction("업무 관리 열기")
-        work_open_action.triggered.connect(self._open_work_from_tray)
+        if not IS_LITE:
+            work_open_action = menu.addAction("업무 관리 열기")
+            work_open_action.triggered.connect(self._open_work_from_tray)
         menu.addSeparator()
         self.act_desktop_widget = menu.addAction("바탕화면 달력 위젯")
         self.act_desktop_widget.setCheckable(True)
@@ -3086,6 +3095,7 @@ class MainWindow(QMainWindow):
 
         # Determine work candidates (must not duplicate cal, memo, or doc)
         work_fallback = "Ctrl+Alt+W"
+
         default_work = default_work_shortcut()
         stored_work = self.repository.get_setting("work_toggle_shortcut", "").strip()
         stored_work_norm = normalize_shortcut(stored_work) if stored_work else ""
@@ -3105,6 +3115,9 @@ class MainWindow(QMainWindow):
 
         applied_work: str | None = None
         try:
+            if IS_LITE:
+                # Lite 판: 업무 화면이 없으므로 업무 단축키를 등록하지 않는다 (다른 프로그램 단축키를 뺏지 않게)
+                raise _LiteSkip()
             self.work_hotkey_manager = QtGlobalHotkeyManager(work_fallback, self._toggle_work_manager, hotkey_id=HOTKEY_WORK_ID)
             for candidate in work_candidates:
                 if self.work_hotkey_manager.update_shortcut(candidate):
@@ -3115,6 +3128,8 @@ class MainWindow(QMainWindow):
 
             if stored_work != applied_work:
                 self.repository.set_setting("work_toggle_shortcut", applied_work)
+        except _LiteSkip:
+            self.work_hotkey_manager = None
         except Exception:
             logger.exception("failed to initialize work global hotkey")
             self.work_hotkey_manager = None
@@ -3146,6 +3161,8 @@ class MainWindow(QMainWindow):
         self._toggle_page("doc")
 
     def _toggle_work_manager(self) -> None:
+        if IS_LITE:
+            return
         self._toggle_page("work")
 
     def _toggle_window_visibility(self) -> None:
@@ -5771,7 +5788,8 @@ class MainWindow(QMainWindow):
         menu.addAction("바탕화면에서 닫기" if card._floating else "바탕화면에 띄우기").triggered.connect(
             lambda: self._toggle_board_memo_floating(card)
         )
-        menu.addAction("메모로 보고서 만들기").triggered.connect(lambda: self._create_report_from_memo(card.entry))
+        if not IS_LITE:  # 보고서 만들기는 업무 화면 기능 (Lite 판에는 없음)
+            menu.addAction("메모로 보고서 만들기").triggered.connect(lambda: self._create_report_from_memo(card.entry))
         menu.addSeparator()
         menu.addAction("메모 삭제").triggered.connect(lambda: self._delete_board_memo(card))
         menu.exec(global_pos)
@@ -6628,9 +6646,10 @@ class MainWindow(QMainWindow):
         close_all_act = menu.addAction("모든 메모 닫기")
         close_all_act.triggered.connect(self._close_all_memos)
 
-        menu.addSeparator()
-        report_act = menu.addAction("메모로 보고서 만들기")
-        report_act.triggered.connect(lambda _=False, e=entry: self._create_report_from_memo(e))
+        if not IS_LITE:  # 보고서 만들기는 업무 화면 기능 (Lite 판에는 없음)
+            menu.addSeparator()
+            report_act = menu.addAction("메모로 보고서 만들기")
+            report_act.triggered.connect(lambda _=False, e=entry: self._create_report_from_memo(e))
 
         menu.addSeparator()
         edit_act = menu.addAction("메모 수정")
@@ -6665,7 +6684,7 @@ class MainWindow(QMainWindow):
             doc_act = menu.addAction("관련 문서로 가기")
             doc_act.triggered.connect(lambda _=False, d=linked_doc_id: self.open_linked_document(d))
             menu.addSeparator()
-        elif has_work_link:
+        elif has_work_link and not IS_LITE:  # Lite 판: 업무 화면이 없으므로 '업무로 가기' 메뉴 없음
             is_folder = getattr(entry, "linked_work_type", "work") == "folder"
             is_doc = bool(entry.title) and entry.title.startswith("[문서]")
             if is_folder:
@@ -8110,7 +8129,7 @@ class MainWindow(QMainWindow):
         self.page_stack.setCurrentWidget(page)
         self.window_switcher.set_active(name)
         self._update_service_menu_for_page(name)
-        self.setWindowTitle(f"바로업무 {APP_VERSION} - {WINDOW_TITLES[name]}")
+        self.setWindowTitle(f"바로업무{EDITION_SUFFIX} {APP_VERSION} - {WINDOW_TITLES[name]}")
         if name == "doc":
             page.apply_palette(self.palette)
             page.reload_tasks()
@@ -8236,6 +8255,8 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(1500, self._prewarm_work_page)
 
     def _prewarm_work_page(self) -> None:
+        if IS_LITE:
+            return
         try:
             if "work" not in self._pages:
                 self._ensure_page("work")

@@ -10,7 +10,98 @@
 import os
 import json
 from pathlib import Path
-from PIL import Image, ImageDraw, ImageFont
+
+# Pillow 는 쓰지 않는다 (취약점이 공개된 오픈소스를 빌드에 넣지 않기 위해 Qt 그리기 기능으로 대체).
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetricsF, QImage, QPainter, QPen, QBrush, QPolygonF
+
+_FONT_FAMILY_CACHE: dict[str, str] = {}
+
+
+def _ensure_gui_app() -> None:
+    from PySide6.QtGui import QGuiApplication
+    if QGuiApplication.instance() is None:
+        from taskcalendar.qt_entry_dialog_bridge import ensure_qt_application
+        ensure_qt_application()
+
+
+def _family_from_file(path: str) -> str:
+    if path in _FONT_FAMILY_CACHE:
+        return _FONT_FAMILY_CACHE[path]
+    family = ""
+    font_id = QFontDatabase.addApplicationFont(path)
+    if font_id >= 0:
+        fams = QFontDatabase.applicationFontFamilies(font_id)
+        if fams:
+            family = fams[0]
+    _FONT_FAMILY_CACHE[path] = family
+    return family
+
+
+class _Font:
+    """PIL ImageFont 대신 쓰는 글꼴 정보 (픽셀 크기 + 굵기)."""
+
+    def __init__(self, family: str, size: int, bold: bool) -> None:
+        self.qfont = QFont(family) if family else QFont()
+        self.qfont.setPixelSize(size)
+        self.qfont.setBold(bold)
+        self.qfont.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+
+
+class _Canvas:
+    """PIL ImageDraw 와 같은 좌표 규칙(끝점 포함, 선은 안쪽으로 굵어짐)으로 QImage 에 그린다."""
+
+    def __init__(self, width: int, height: int, background: tuple[int, int, int, int]) -> None:
+        _ensure_gui_app()
+        self.image = QImage(width, height, QImage.Format.Format_ARGB32)
+        self.image.fill(QColor(*background))
+        self.painter = QPainter(self.image)
+        self.painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        self.painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+    @staticmethod
+    def _box(xy, width: float) -> QRectF:
+        x0, y0, x1, y1 = xy
+        half = width / 2.0
+        return QRectF(x0 + half, y0 + half, (x1 - x0 + 1) - width, (y1 - y0 + 1) - width)
+
+    def _set(self, outline, fill, width: float) -> None:
+        self.painter.setPen(QPen(QColor(outline), width) if outline and width > 0 else Qt.PenStyle.NoPen)
+        self.painter.setBrush(QBrush(QColor(fill)) if fill else Qt.BrushStyle.NoBrush)
+
+    def rectangle(self, xy, fill=None, outline=None, width: float = 1) -> None:
+        self._set(outline, fill, width)
+        self.painter.drawRect(self._box(xy, width if outline else 0))
+
+    def rounded_rectangle(self, xy, radius: float = 0, fill=None, outline=None, width: float = 1) -> None:
+        self._set(outline, fill, width)
+        r = max(0.0, radius - (width / 2.0 if outline else 0))
+        self.painter.drawRoundedRect(self._box(xy, width if outline else 0), r, r)
+
+    def line(self, xy, fill=None, width: float = 1) -> None:
+        x0, y0, x1, y1 = xy
+        pen = QPen(QColor(fill), width)
+        pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+        self.painter.setPen(pen)
+        self.painter.drawLine(QPointF(x0 + 0.5, y0 + 0.5), QPointF(x1 + 0.5, y1 + 0.5))
+
+    def polygon(self, points, fill=None) -> None:
+        self._set(None, fill, 0)
+        self.painter.drawPolygon(QPolygonF([QPointF(x, y) for x, y in points]))
+
+    def text(self, xy, text: str, font: _Font, fill=None) -> None:
+        # PIL 기본 기준점(왼쪽·글꼴 상단)과 맞추기 위해 상단 + ascent 위치를 글자 기준선으로 쓴다.
+        x, y = xy
+        self.painter.setFont(font.qfont)
+        self.painter.setPen(QColor(fill))
+        self.painter.drawText(QPointF(x, y + QFontMetricsF(font.qfont).ascent()), text)
+
+    def save(self, save_path: str) -> None:
+        self.painter.end()
+        if save_path:
+            os.makedirs(os.path.dirname(save_path), exist_ok=True)
+            self.image.save(save_path, "PNG")
+
 
 def get_visual_templates() -> list[dict]:
     """일러스트, 장식, 이미지·카툰 등 '이미지 템플릿' 폴더의 서브디렉토리를 스캔하여 이미지 라이브러리 목록 반환"""
@@ -70,7 +161,8 @@ def get_visual_templates() -> list[dict]:
 
     return results
 
-def ensure_font(size: int, bold: bool = False):
+def ensure_font(size: int, bold: bool = False) -> _Font:
+    _ensure_gui_app()
     font_paths = [
         'C:/Windows/Fonts/malgunbd.ttf' if bold else 'C:/Windows/Fonts/malgun.ttf',
         'C:/Windows/Fonts/malgun.ttf',
@@ -79,16 +171,15 @@ def ensure_font(size: int, bold: bool = False):
     ]
     for p in font_paths:
         if os.path.exists(p):
-            try:
-                return ImageFont.truetype(p, size)
-            except Exception:
-                continue
-    return ImageFont.load_default()
+            family = _family_from_file(p)
+            if family:
+                # malgunbd.ttf 자체가 굵은 글꼴이라 굵게를 따로 켜지 않아도 되지만, 대체 글꼴일 때를 위해 같이 지정
+                return _Font(family, size, bold)
+    return _Font("", size, bold)
 
 def create_official_seal(org_name: str = "행정기관", save_path: str = "") -> str:
     """공인/직인 (규격 정방형 관인 200x200)"""
-    img = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
+    draw = _Canvas(200, 200, (0, 0, 0, 0))
     color = "#B91C1C"
 
     # 외곽 테두리 (깔끔한 단일 테두리)
@@ -106,9 +197,7 @@ def create_official_seal(org_name: str = "행정기관", save_path: str = "") ->
     draw.text((110, 36), chars[2], font=font, fill=color)
     draw.text((110, 106), chars[3], font=font, fill=color)
 
-    if save_path:
-        os.makedirs(os.path.dirname(save_path), exist_ok=True)
-        img.save(save_path, "PNG")
+    draw.save(save_path)
     return save_path
 
 def create_approval_stamp(roles: list[str] = None, save_path: str = "") -> str:
@@ -118,8 +207,7 @@ def create_approval_stamp(roles: list[str] = None, save_path: str = "") -> str:
 
     width = 80 + len(roles) * 75
     height = 96
-    img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
+    draw = _Canvas(width, height, (0, 0, 0, 0))
     border_color = "#1E293B"
 
     # 외곽선
@@ -148,17 +236,14 @@ def create_approval_stamp(roles: list[str] = None, save_path: str = "") -> str:
         # 직급 텍스트 중앙 정렬
         draw.text((x_left + (col_w - len(role) * 12) // 2, 7), role, font=font_role, fill=border_color)
 
-    if save_path:
-        os.makedirs(os.path.dirname(save_path), exist_ok=True)
-        img.save(save_path, "PNG")
+    draw.save(save_path)
     return save_path
 
 def create_badge_stamp(text: str, color: str = "#DC2626", bg: str = "#FEF2F2", sub_text: str = "", save_path: str = "") -> str:
     """행정 고무인 / 상태 도장 (원본대조필, 대외비, 긴급, 접수 등)"""
     width = 170
     height = 68 if sub_text else 46
-    img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
+    draw = _Canvas(width, height, (0, 0, 0, 0))
 
     draw.rounded_rectangle([2, 2, width - 2, height - 2], radius=6, outline=color, fill=bg, width=2)
 
@@ -172,21 +257,16 @@ def create_badge_stamp(text: str, color: str = "#DC2626", bg: str = "#FEF2F2", s
         font_sub = ensure_font(11, bold=False)
         draw.text((10, 48), sub_text, font=font_sub, fill=color)
 
-    if save_path:
-        os.makedirs(os.path.dirname(save_path), exist_ok=True)
-        img.save(save_path, "PNG")
+    draw.save(save_path)
     return save_path
 
 def create_end_mark(save_path: str = "") -> str:
     """공문서 표준 종결 부호 '끝.' 배지 이미지"""
-    img = Image.new("RGBA", (90, 32), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
+    draw = _Canvas(90, 32, (0, 0, 0, 0))
     draw.rounded_rectangle([2, 2, 88, 30], radius=4, outline="#2563EB", fill="#EFF6FF", width=1)
     font = ensure_font(16, bold=True)
     draw.text((26, 5), "끝.", font=font, fill="#1D4ED8")
-    if save_path:
-        os.makedirs(os.path.dirname(save_path), exist_ok=True)
-        img.save(save_path, "PNG")
+    draw.save(save_path)
     return save_path
 
 def create_process_flow_chart(steps: list[str], title: str = "업무 추진 절차", save_path: str = "") -> str:
@@ -200,8 +280,7 @@ def create_process_flow_chart(steps: list[str], title: str = "업무 추진 절�
     width = pad_x * 2 + step_count * box_w + (step_count - 1) * gap
     height = pad_y + box_h + 30
 
-    img = Image.new("RGBA", (width, height), (255, 255, 255, 255))
-    draw = ImageDraw.Draw(img)
+    draw = _Canvas(width, height, (255, 255, 255, 255))
 
     font_title = ensure_font(15, bold=True)
     font_step_no = ensure_font(11, bold=True)
@@ -237,9 +316,7 @@ def create_process_flow_chart(steps: list[str], title: str = "업무 추진 절�
                 (arrow_end_x, arrow_y + 6)
             ], fill="#94A3B8")
 
-    if save_path:
-        os.makedirs(os.path.dirname(save_path), exist_ok=True)
-        img.save(save_path, "PNG")
+    draw.save(save_path)
     return save_path
 
 def generate_default_templates(target_dir: Path) -> list[dict]:

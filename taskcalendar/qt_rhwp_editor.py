@@ -813,11 +813,15 @@ class RhwpEditorWidget(QWidget):
 
         import base64
         import os
-        from PIL import Image
+        from PySide6.QtGui import QImageReader
 
         try:
-            with Image.open(filepath) as pil_img:
-                w, h = pil_img.size
+            # 그림 크기만 읽는다 (Pillow 대신 Qt 사용)
+            reader = QImageReader(filepath)
+            size = reader.size()
+            if not size.isValid():
+                raise ValueError(reader.errorString() or "이미지 크기를 읽을 수 없습니다")
+            w, h = size.width(), size.height()
             with open(filepath, "rb") as f:
                 raw_bytes = f.read()
             b64_str = base64.b64encode(raw_bytes).decode("ascii")

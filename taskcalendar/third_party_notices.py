@@ -77,13 +77,14 @@ NOTICES_TEXT = """바로업무  제3자 오픈소스 고지 (Third-Party Notices
 7) libffi / Expat (pyexpat)
    License : MIT
 
-8) zstandard (zstd)
-   License : BSD-3-Clause
+8) pypdf  (첨부 PDF 글자 추출) / defusedxml
+   License : BSD-3-Clause (pypdf), PSF License (defusedxml)
+   https://github.com/py-pdf/pypdf
 
-9) OpenSSL 3  (libssl-3 / libcrypto-3)
-   License : Apache License 2.0
-   https://www.apache.org/licenses/LICENSE-2.0
-   Copyright (c) The OpenSSL Project Authors
+9) pywin32  (Windows 연동)
+   License : PSF License
+   https://github.com/mhammond/pywin32
+   ※ OpenSSL·zstd·Pillow 는 실행 파일에 넣지 않습니다 (인터넷 통신 없음, 쓰지 않는 기능 제외).
 
 10) Microsoft Visual C++ 런타임 (MSVCP140.dll, VCRUNTIME140.dll 등)
     Microsoft 재배포 조건에 따라 함께 배포됩니다.

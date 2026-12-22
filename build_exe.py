@@ -35,7 +35,15 @@ a = Analysis(
     excludes=['tkinter', '_tkinter', 'tcl', 'numpy', 'scipy', 'matplotlib', 'PySide6.QtQuick', 'PySide6.QtQml', 'PySide6.QtVirtualKeyboard', 'PySide6.QtPdf', 'PySide6.QtOpenGL', 'lxml', 'bs4', 'soupsieve',
               # 법령 검색·AI 기능 제거로 인터넷 통신이 없으므로 OpenSSL 과 통신 라이브러리를 넣지 않는다
               'ssl', '_ssl', '_hashlib', 'requests', 'urllib3', 'certifi', 'truststore', 'h2', 'hpack', 'hyperframe',
-              'brotli', 'idna', 'charset_normalizer', 'chardet', 'cryptography', 'cffi', '_cffi_backend', 'pycparser'],
+              'brotli', 'idna', 'charset_normalizer', 'chardet', 'cryptography', 'cffi', '_cffi_backend', 'pycparser',
+              # Pillow 는 취약점(CVE-2026-137940, 수정판 없음) 때문에 넣지 않는다. 그림은 Qt 로 그린다.
+              'PIL',
+              # 쓰지 않는 라이브러리는 넣지 않는다 (취약점 점검 대상을 줄임)
+              #  - zstd(CVE-2026-124851)·bz2·lzma 압축: 우리 파일(xlsx·hwpx·zip)은 deflate 만 씀
+              #  - pypdf 의 선택 기능(pycryptodome 암호 PDF, fontTools 글꼴 해석, python-bidi 아랍어 표시)
+              #  - asyncio·multiprocessing: 쓰지 않음
+              '_zstd', 'compression.zstd', 'bz2', '_bz2', 'lzma', '_lzma',
+              'Crypto', 'fontTools', 'bidi', 'asyncio', 'multiprocessing'],
     noarchive=False,
     optimize=1,
 )
@@ -60,6 +68,13 @@ a.binaries = [
         or 'mingw64' in str(x[1]).lower()
     )
 ]
+# SQLite: build_deps/sqlite/sqlite3.dll 이 있으면 파이썬 기본(3.50.4, CVE 다수) 대신 그것을 넣는다.
+# (sqlite.org 공식 DLL. 없으면 파이썬 것을 그대로 쓴다 — 업무망 빌드 등)
+import os as _os
+_sqlite_new = _os.path.join(_os.path.abspath('.'), 'build_deps', 'sqlite', 'sqlite3.dll')
+if _os.path.isfile(_sqlite_new):
+    a.binaries = [(x[0], _sqlite_new, x[2]) if x[0].lower() == 'sqlite3.dll' else x for x in a.binaries]
+    print('[build] SQLite DLL 교체:', _sqlite_new)
 # QtQuick/QML 은 사용하지 않는다. PySide6 버전에 따라 qml 폴더(수천 개 파일)가 딸려 들어와
 # onefile 실행 시 압축 해제 실패(Failed to extract entry ... qml)의 원인이 되므로 명시적으로 뺀다.
 a.datas = [x for x in a.datas if not x[0].replace(chr(92), '/').lower().startswith('pyside6/qml/')]
@@ -98,20 +113,58 @@ exe = EXE(
 '''
 
 
+# ---------------------------------------------------------------------------
+# Lite 판 (python build_exe.py --lite)
+#  업무(인수인계) 기능 소스, 내장 한글 편집기(rhwp: JS·WASM), Qt WebEngine(Chromium)을 실행 파일에 넣지 않는다.
+#  실행 파일 이름은 calendar_lite.exe, 창 제목은 '바로업무 Lite'. (taskcalendar/edition.py 가 판을 알아냄)
+# ---------------------------------------------------------------------------
+LITE_EXCLUDES = [
+    # 업무(인수인계) 화면과 그것만 쓰는 모듈
+    'taskcalendar.qt_work_manager', 'taskcalendar.qt_rhwp_editor', 'taskcalendar.work_link_dialog',
+    'taskcalendar.memo_report_generator', 'taskcalendar.image_template_dialog', 'taskcalendar.image_templates',
+    'taskcalendar.korean_report_hwpx',
+    # 한글 편집기를 띄우던 Qt WebEngine(Chromium)
+    'PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets', 'PySide6.QtWebEngineQuick', 'PySide6.QtWebChannel',
+    'PySide6.QtPositioning', 'PySide6.QtQuickWidgets',
+]
+LITE_DATA_PREFIXES = ('taskcalendar/assets/rhwp', 'taskcalendar/korean_report_hwpx')
+
+
+def make_lite_spec(spec: str) -> str:
+    """전체판 spec 내용을 Lite 판으로 바꾼다."""
+    out = spec.replace(
+        "('taskcalendar/korean_report_hwpx', 'taskcalendar/korean_report_hwpx'), ", ""
+    )
+    marker = "              'PIL',\n"
+    assert marker in out, "spec 에 'PIL' 제외 줄이 없습니다"
+    out = out.replace(marker, marker + "              # --- Lite 판: 업무 기능·한글 편집기·WebEngine 제외 ---\n"
+                      + "".join(f"              {m!r},\n" for m in LITE_EXCLUDES), 1)
+    filt = ("\n# Lite 판: 한글 편집기(rhwp)·보고서 서식 데이터 파일도 넣지 않는다\n"
+            f"a.datas = [x for x in a.datas if not x[0].replace(chr(92), '/').startswith({LITE_DATA_PREFIXES!r})]\n"
+            "a.binaries = [x for x in a.binaries if 'qtwebengine' not in x[0].lower() and 'webengine' not in x[0].lower()]\n")
+    out = out.replace("\npyz = PYZ(a.pure)", filt + "\npyz = PYZ(a.pure)", 1)
+    assert "name='calendar'," in out
+    out = out.replace("name='calendar',", "name='calendar_lite',", 1)
+    out = out.replace("    restore_rhwp_wasm()\n", "", 1)
+    return out
+
+
 def main() -> None:
     os.chdir(ROOT)
+    lite = "--lite" in sys.argv[1:]
 
     print("=== Step 1: Restoring assets ===")
     restore_app_icon()
-    restore_rhwp_wasm()
+    if not lite:
+        restore_rhwp_wasm()
     restore_chrome_extension_zip()
     restore_sticker_v2()
 
-    print("=== Step 2: Preparing spec file ===")
-    spec_path = ROOT / "Calendar.spec"
+    print("=== Step 2: Preparing spec file ===" + (" (Lite 판)" if lite else ""))
+    spec_path = ROOT / ("Calendar_lite.spec" if lite else "Calendar.spec")
     # 항상 이 스크립트에 들어 있는 내용으로 다시 쓴다 (예전 spec 이 남아 있어도 최신 설정으로 빌드되도록)
-    spec_path.write_text(SPEC_TEMPLATE, encoding="utf-8")
-    print("[OK] Wrote Calendar.spec from build_exe.py")
+    spec_path.write_text(make_lite_spec(SPEC_TEMPLATE) if lite else SPEC_TEMPLATE, encoding="utf-8")
+    print(f"[OK] Wrote {spec_path.name} from build_exe.py")
 
     import subprocess
     cmd = [sys.executable, "-m", "PyInstaller", str(spec_path), "--noconfirm", "--clean"]
@@ -120,7 +173,7 @@ def main() -> None:
     if res.returncode == 0:
         print("\n=== Build Completed Successfully! ===")
         dist_dir = ROOT / "dist"
-        cal_exe = dist_dir / "calendar.exe"
+        cal_exe = dist_dir / ("calendar_lite.exe" if lite else "calendar.exe")
         import shutil
         if cal_exe.exists():
             print(f"Output executable: {cal_exe} ({cal_exe.stat().st_size:,} bytes)")

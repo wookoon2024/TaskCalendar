@@ -20,7 +20,15 @@ a = Analysis(
     excludes=['tkinter', '_tkinter', 'tcl', 'numpy', 'scipy', 'matplotlib', 'PySide6.QtQuick', 'PySide6.QtQml', 'PySide6.QtVirtualKeyboard', 'PySide6.QtPdf', 'PySide6.QtOpenGL', 'lxml', 'bs4', 'soupsieve',
               # 법령 검색·AI 기능 제거로 인터넷 통신이 없으므로 OpenSSL 과 통신 라이브러리를 넣지 않는다
               'ssl', '_ssl', '_hashlib', 'requests', 'urllib3', 'certifi', 'truststore', 'h2', 'hpack', 'hyperframe',
-              'brotli', 'idna', 'charset_normalizer', 'chardet', 'cryptography', 'cffi', '_cffi_backend', 'pycparser'],
+              'brotli', 'idna', 'charset_normalizer', 'chardet', 'cryptography', 'cffi', '_cffi_backend', 'pycparser',
+              # Pillow 는 취약점(CVE-2026-137940, 수정판 없음) 때문에 넣지 않는다. 그림은 Qt 로 그린다.
+              'PIL',
+              # 쓰지 않는 라이브러리는 넣지 않는다 (취약점 점검 대상을 줄임)
+              #  - zstd(CVE-2026-124851)·bz2·lzma 압축: 우리 파일(xlsx·hwpx·zip)은 deflate 만 씀
+              #  - pypdf 의 선택 기능(pycryptodome 암호 PDF, fontTools 글꼴 해석, python-bidi 아랍어 표시)
+              #  - asyncio·multiprocessing: 쓰지 않음
+              '_zstd', 'compression.zstd', 'bz2', '_bz2', 'lzma', '_lzma',
+              'Crypto', 'fontTools', 'bidi', 'asyncio', 'multiprocessing'],
     noarchive=False,
     optimize=1,
 )
@@ -45,6 +53,13 @@ a.binaries = [
         or 'mingw64' in str(x[1]).lower()
     )
 ]
+# SQLite: build_deps/sqlite/sqlite3.dll 이 있으면 파이썬 기본(3.50.4, CVE 다수) 대신 그것을 넣는다.
+# (sqlite.org 공식 DLL. 없으면 파이썬 것을 그대로 쓴다 — 업무망 빌드 등)
+import os as _os
+_sqlite_new = _os.path.join(_os.path.abspath('.'), 'build_deps', 'sqlite', 'sqlite3.dll')
+if _os.path.isfile(_sqlite_new):
+    a.binaries = [(x[0], _sqlite_new, x[2]) if x[0].lower() == 'sqlite3.dll' else x for x in a.binaries]
+    print('[build] SQLite DLL 교체:', _sqlite_new)
 # QtQuick/QML 은 사용하지 않는다. PySide6 버전에 따라 qml 폴더(수천 개 파일)가 딸려 들어와
 # onefile 실행 시 압축 해제 실패(Failed to extract entry ... qml)의 원인이 되므로 명시적으로 뺀다.
 a.datas = [x for x in a.datas if not x[0].replace(chr(92), '/').lower().startswith('pyside6/qml/')]
