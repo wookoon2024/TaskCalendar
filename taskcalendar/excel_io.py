@@ -172,8 +172,10 @@ def export_entries_to_excel(
 
 
 def import_entries_from_excel(file_path: Path) -> tuple[list[CalendarEntry], dict[str, str]]:
-    _, load_workbook = _require_openpyxl()
-    wb = load_workbook(filename=file_path, read_only=True, data_only=True)
+    # Lite 판에는 Expat 이 없어 openpyxl 로 읽을 수 없으므로 자체 읽기 도구(xlsx_reader)를 쓴다
+    from taskcalendar.xlsx_reader import load_workbook_values
+
+    wb = load_workbook_values(file_path)
     try:
         ws = wb["entries"] if "entries" in wb.sheetnames else wb.active
 

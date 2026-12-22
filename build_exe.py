@@ -126,6 +126,9 @@ LITE_EXCLUDES = [
     # 한글 편집기를 띄우던 Qt WebEngine(Chromium)
     'PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets', 'PySide6.QtWebEngineQuick', 'PySide6.QtWebChannel',
     'PySide6.QtPositioning', 'PySide6.QtQuickWidgets',
+    # Expat(XML 해석, 최신 2.11.0 에도 미해결 CVE). Lite 의 엑셀 가져오기는 taskcalendar/xlsx_reader.py 로 읽는다
+    'pyexpat', 'xml.parsers.expat', '_elementtree', 'xml.sax', 'xml.dom.minidom', 'xml.dom.expatbuilder',
+    'defusedxml', 'plistlib',
 ]
 LITE_DATA_PREFIXES = ('taskcalendar/assets/rhwp', 'taskcalendar/korean_report_hwpx')
 
